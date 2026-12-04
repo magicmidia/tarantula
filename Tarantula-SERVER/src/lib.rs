@@ -50,6 +50,7 @@ pub mod host_keys;
 pub mod http;
 pub mod instance;
 pub mod jobs;
+pub mod key_rotation;
 pub mod maintenance;
 pub mod metrics;
 pub mod models;

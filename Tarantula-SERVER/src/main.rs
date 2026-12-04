@@ -85,6 +85,11 @@ async fn run() -> Result<(), Box<dyn Error>> {
             let args: Vec<String> = env::args().skip(2).collect();
             process::exit(tarantula_server::user_console::run_command(&args).await)
         }
+        // B6: `keys rotate --key <totp|credential|artifact|pki|recording> [--dry-run]` (docs/operacao/runbooks.md).
+        Some("keys") => {
+            let args: Vec<String> = env::args().skip(2).collect();
+            process::exit(tarantula_server::key_rotation::run(&args).await)
+        }
         Some("pki") => {
             let args: Vec<String> = env::args().skip(2).collect();
             tarantula_server::pki::cli::run(&args).await
@@ -100,7 +105,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
         Some("serve") => serve().await,
         _ => {
             eprintln!(
-                "Usage: tarantula-server <migrate|doctor|config|backup|maintenance|bootstrap|recover-account|recover-with-material|rotate-recovery-material|user|pki|models|collections|serve>"
+                "Usage: tarantula-server <migrate|doctor|config|backup|maintenance|bootstrap|recover-account|recover-with-material|rotate-recovery-material|user|keys|pki|models|collections|serve>"
             );
             process::exit(2);
         }
@@ -250,6 +255,20 @@ async fn serve() -> Result<(), Box<dyn Error>> {
         ];
         if !tarantula_server::bootstrap::credential_key_is_independent(seed, &others) {
             return Err("TARANTULA_PACKAGE_SIGNING_KEY must be independent from TARANTULA_TOTP_KEY, TARANTULA_CREDENTIAL_KEY, TARANTULA_ARTIFACT_KEY and TARANTULA_PKI_KEY".into());
+        }
+    }
+    // The master key of the terminal recordings (05-FIA) is dedicated too (B6): it must not repeat any other key.
+    // `terminal` was built above (a set-and-invalid value already stopped the start); `RecordingKey::from_env` reads it again.
+    if let Ok(Some(recording)) = tarantula_server::terminal_recording::RecordingKey::from_env() {
+        let others = [
+            Some(totp_key),
+            credential_key,
+            tarantula_server::bootstrap::load_artifact_key().ok(),
+            tarantula_server::bootstrap::load_pki_key().ok(),
+            package_seed.as_deref().copied(),
+        ];
+        if !recording.is_independent_of(&others) {
+            return Err("TARANTULA_RECORDING_KEY must be independent from TARANTULA_TOTP_KEY, TARANTULA_CREDENTIAL_KEY, TARANTULA_ARTIFACT_KEY, TARANTULA_PKI_KEY and TARANTULA_PACKAGE_SIGNING_KEY".into());
         }
     }
     // Writing to equipment (DEC-135; 07-T16): the terminal session and the confirmation of a change need the signer. Both come
