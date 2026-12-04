@@ -409,6 +409,36 @@ fn the_package_decides_assignment_and_expiry_and_an_unproven_time_defers() {
     assert_eq!(Case::ok().decide(&authorization), Decision::Go);
 }
 
+/// 04-T6/T7 (DEC-064/020): the organization suspended by the SERVER executes NO write, `offline_ok` included, with or
+/// without a session; the control is the same authorization and facts with the package assigning the asset.
+#[test]
+fn an_organization_suspended_by_the_server_writes_nothing_not_even_with_offline_ok() {
+    let mut allowed = spec();
+    allowed.offline_ok = true;
+    let authorization = verified(&allowed);
+    for session in [false, true] {
+        let ok = Case {
+            session,
+            ..Case::ok()
+        };
+        assert_eq!(
+            ok.decide(&authorization),
+            Decision::Go,
+            "controle, session={session}"
+        );
+        let suspended = Case {
+            session,
+            package: PackageState::Suspended(Suspension::OrganizationSuspendedByServer),
+            ..Case::ok()
+        };
+        assert_eq!(
+            suspended.decide(&authorization),
+            Decision::Refuse("organization_suspended"),
+            "session={session}"
+        );
+    }
+}
+
 #[test]
 fn an_expired_authorization_is_refused_and_one_inside_its_window_runs() {
     let mut window = spec();

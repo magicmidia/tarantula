@@ -213,6 +213,12 @@ pub fn decide(authorization: &Authorization, facts: &Facts<'_>) -> Decision {
         PackageState::Suspended(Suspension::TimeUnproven) => {
             return Decision::Defer("time_untrusted");
         }
+        // DEC-064/020/026: the SERVER suspended the organization (signed `organization_state`): nothing is written,
+        // `offline_ok` included. Terminal; the authorization is not consumed and the SERVER may deliver it again once
+        // the organization is reactivated and a new package arrives.
+        PackageState::Suspended(Suspension::OrganizationSuspendedByServer) => {
+            return Decision::Refuse("organization_suspended");
+        }
         PackageState::Suspended(Suspension::PackageExpired | Suspension::OrganizationSuspended) => {
             return Decision::Refuse("organization_expired");
         }

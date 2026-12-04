@@ -68,6 +68,8 @@ struct Spec {
     valid_until: i64,
     policy: i32,
     telnet_org: bool,
+    /// `OrganizationState` as the SERVER signs it (0 = active).
+    organization_state: i32,
     assets: Vec<AssetAssignment>,
     schedules: Vec<StatusScheduleAssignment>,
     keys: Vec<HostKeyEntry>,
@@ -139,6 +141,7 @@ impl Spec {
             valid_until: NOW + 30 * DAY,
             policy: ExpirationPolicy::AffectedOperations as i32,
             telnet_org: false,
+            organization_state: 0,
             assets: vec![asset("asset-1")],
             schedules: Vec::new(),
             keys: Vec::new(),
@@ -158,6 +161,7 @@ impl Spec {
             valid_until_unix_seconds: self.valid_until,
             expiration_policy: self.policy,
             telnet_organization_enabled: self.telnet_org,
+            organization_state: self.organization_state,
             assets: self.assets.clone(),
             status_schedules: self.schedules.clone(),
             host_keys: self.keys.clone(),
@@ -1595,4 +1599,64 @@ async fn up_to_two_server_keys_verify_packages_and_the_key_id_only_selects_never
     // Zero or three keys is not a configuration.
     assert!(PackageVerifier::with_keys(&[], AGENT).is_none());
     assert!(PackageVerifier::with_keys(&[public(1), public(2), public(3)], AGENT).is_none());
+}
+
+/// 04-T6/T7 (DEC-064/020/026): the signed `organization_state`. A package of a SUSPENDED organization, even with
+/// everything else valid (and with the time unproven, which is not a deferral here), stops every operation of the
+/// organization at the gate and for each asset; a newer ACTIVE package resumes; a local edit of the stored summary
+/// breaks the seal (fail closed). The control is the same package, active.
+#[tokio::test]
+async fn a_package_that_says_the_organization_is_suspended_stops_every_operation_until_an_active_one_arrives()
+ {
+    let dir = tempfile::tempdir().unwrap();
+    let store = store(dir.path(), ORG).await;
+    let fresh = Some(trusted(NOW, NOW));
+
+    deliver(&store, &Spec::new(1))
+        .await
+        .expect("active package");
+    let view = load_view(&store).await.unwrap().unwrap();
+    assert_eq!(gate(&store, fresh).await, Ok(()));
+    assert_eq!(view.authorize("asset-1", fresh), Ok(()));
+
+    let mut suspended = Spec::new(2);
+    suspended.organization_state = 1;
+    deliver(&store, &suspended)
+        .await
+        .expect("suspended package");
+    let view = load_view(&store).await.unwrap().unwrap();
+    let by_server = Err(Suspension::OrganizationSuspendedByServer);
+    assert_eq!(gate(&store, fresh).await, by_server);
+    assert_eq!(view.authorize("asset-1", fresh), by_server);
+    assert_eq!(view.operational(fresh), by_server);
+    // Not a deferral: the suspension holds without a trusted time too.
+    assert_eq!(gate(&store, None).await, by_server);
+    assert_eq!(
+        Suspension::OrganizationSuspendedByServer.code(),
+        "organization_suspended"
+    );
+
+    // An unknown state (a newer SERVER) reads as suspended.
+    let mut unknown = Spec::new(3);
+    unknown.organization_state = 7;
+    deliver(&store, &unknown)
+        .await
+        .expect("unknown state package");
+    assert_eq!(gate(&store, fresh).await, by_server);
+
+    // The summary is sealed: flipping the column back to "active" on disk makes the row unreadable.
+    sqlx::query("UPDATE operation_package SET organization_suspended = 0")
+        .execute(&raw(&store).await)
+        .await
+        .expect("local edit");
+    assert_eq!(
+        gate(&store, fresh).await,
+        Err(Suspension::PackageUnreadable)
+    );
+
+    // A newer active package resumes (the SERVER reissues on reactivation).
+    deliver(&store, &Spec::new(4)).await.expect("reactivated");
+    let view = load_view(&store).await.unwrap().unwrap();
+    assert_eq!(gate(&store, fresh).await, Ok(()));
+    assert_eq!(view.authorize("asset-1", fresh), Ok(()));
 }

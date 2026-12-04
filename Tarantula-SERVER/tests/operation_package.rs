@@ -15,7 +15,9 @@ use tarantula_contracts::operation_package::{
     MAX_BODY_BYTES, MAX_ENVELOPE_OVERHEAD_BYTES, MAX_SERVER_MESSAGE_BYTES,
 };
 use tarantula_contracts::{
-    agent_session::{ExpirationPolicy, OperationPackage, OperationPackageBody, PackageAck},
+    agent_session::{
+        ExpirationPolicy, OperationPackage, OperationPackageBody, OrganizationState, PackageAck,
+    },
     operation_package::{codec::decode_body, signing_input},
 };
 use tarantula_server::{
@@ -474,6 +476,11 @@ async fn a_revoked_binding_or_a_suspended_organization_gets_an_empty_package() {
         .await
         .expect("active");
     assert_eq!(open(&full).status_schedules.len(), 1);
+    // 04-T6/T7: an active organization says so (the control of the assertion below).
+    assert_eq!(
+        open(&full).organization_state,
+        OrganizationState::Active as i32
+    );
     // Suspended organization: the package authorizes nothing (the AGENT cancels what it holds).
     env.set_org_status(&scene.org, "suspended").await;
     let (empty, revision) = issue(&scene, &packages, &scene.org, 1)
@@ -484,6 +491,8 @@ async fn a_revoked_binding_or_a_suspended_organization_gets_an_empty_package() {
     assert!(body.assets.is_empty() && body.status_schedules.is_empty());
     assert!(body.host_keys.is_empty() && body.credentials.is_empty());
     assert!(!body.telnet_organization_enabled);
+    // ... and it SAYS it is suspended (signed), as a NEW revision at the very next session: suspending is the reissue.
+    assert_eq!(body.organization_state, OrganizationState::Suspended as i32);
     // Reactivated: the full package comes back with a newer revision.
     env.set_org_status(&scene.org, "active").await;
     let (back, three) = issue(&scene, &packages, &scene.org, 2)
@@ -491,6 +500,10 @@ async fn a_revoked_binding_or_a_suspended_organization_gets_an_empty_package() {
         .expect("active again");
     assert_eq!(three, 3);
     assert_eq!(open(&back).status_schedules.len(), 1);
+    assert_eq!(
+        open(&back).organization_state,
+        OrganizationState::Active as i32
+    );
     // Revoked binding: empty again.
     owner_exec(env, "UPDATE tarantula.agent_organization_bindings SET status='revoked',revoked_at=clock_timestamp() WHERE agent_instance_id=decode($1,'hex') AND organization_id=$2", &[&hex(&scene.agent), &scene.org]).await;
     let (revoked, four) = issue(&scene, &packages, &scene.org, 3)
@@ -498,6 +511,11 @@ async fn a_revoked_binding_or_a_suspended_organization_gets_an_empty_package() {
         .expect("revoked");
     assert_eq!(four, 4);
     assert!(open(&revoked).status_schedules.is_empty());
+    // A revoked binding of an ACTIVE organization is not a suspension of the organization.
+    assert_eq!(
+        open(&revoked).organization_state,
+        OrganizationState::Active as i32
+    );
 }
 
 #[tokio::test]
