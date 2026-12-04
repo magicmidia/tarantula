@@ -6,7 +6,7 @@ import { menuAllows } from '../lib/menuAccess';
 
 // Navegação de seções do mockup (Geral, Retenção, Notificações, Segurança; "Integrações" virou "Exportação Git") + Organizações e Agentes.
 // Seção por organização sem organização ativa fica desabilitada com o selo "Selecione" e a dica do que fazer; seção sem tela não existe.
-type Section = 'general' | 'security' | 'organizations' | 'agents' | 'sites' | 'activity' | 'retention' | 'credential-policy' | 'git-export' | 'notifications' | 'notification-destinations' | 'terminal' | 'service-accounts' | 'maintenance'; // 07-T17: 'maintenance'; 06-T10: 'service-accounts'; W2: 'sites'; W3: 'activity', 'git-export'; V4: 'retention', 'credential-policy'
+type Section = 'general' | 'security' | 'organizations' | 'agents' | 'sites' | 'activity' | 'retention' | 'credential-policy' | 'git-export' | 'notifications' | 'notification-destinations' | 'terminal' | 'write' | 'service-accounts' | 'maintenance'; // 07-T17: 'maintenance'; 06-T10: 'service-accounts'; W2: 'sites'; W3: 'activity', 'git-export'; V4: 'retention', 'credential-policy'
 const props = defineProps<{
   active: Section;
   subtitle?: string;
@@ -33,6 +33,8 @@ const allItems = computed<{ key: string; label: string; href: string | null; hin
   ...(props.user?.is_global_administrator ? [{ key: 'notification-destinations', label: 'Destinos de webhook', href: '/settings/notification-destinations' }] : []),
   // --- WEB-T9b: terminal remoto (Telnet, gravação e prazos; por organização) ---
   { key: 'terminal', label: 'Terminal', href: navOrgId.value ? `/organizations/${encodeURIComponent(navOrgId.value)}/settings/terminal` : null, hint: 'Selecione uma organização para ver o terminal' },
+  // --- A7: escrita offline (política e autorizações de escrita; por organização, todo membro lê as autorizações) ---
+  { key: 'write', label: 'Escrita', href: navOrgId.value ? `/organizations/${encodeURIComponent(navOrgId.value)}/settings/write` : null, hint: 'Selecione uma organização para ver a escrita offline' },
   // --- 07-T17: manutenção e cerca de restauração, só do administrador global (o SERVER recusa os demais com 403; o item some para eles) ---
   ...(props.user?.is_global_administrator ? [{ key: 'maintenance', label: 'Manutenção', href: '/settings/maintenance' }] : []),
   { key: 'security', label: 'Segurança', href: '/settings/security' },
