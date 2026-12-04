@@ -3031,8 +3031,9 @@ paths:
         `clear_fields: ["label"]`; both together is `conflicts_with_clear`, neither is `400`. Requires
         the current revision through If-Match (`412` when stale, `428` when absent); a vinculo that is
         not active (revoked, suspended) is history and is refused with `409 agent_binding_not_active`;
-        a successful change moves the revision and leaves `agent.label_changed` in the audit trail. Revoking an
-        AGENT, renewing its certificate and its lifecycle are not here.
+        a successful change moves the revision and leaves `agent.label_changed` in the audit trail. Revoking the
+        vinculo or the identity, reconfirming and re-enrolling are `revokeAgentBinding`, `revokeAgentIdentity`,
+        `reconfirmAgentBinding` and `issueAgentReenrollmentGrant`.
       security: [{ bearerAuth: [] }]
       parameters:
         - { $ref: '#/components/parameters/IdempotencyKey' }
@@ -3058,6 +3059,183 @@ paths:
         '412': { $ref: '#/components/responses/Problem' }
         '413': { $ref: '#/components/responses/Problem' }
         '428': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/agents/{agentId}/revoke-binding:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: agentId, in: path, required: true, schema: { type: string, pattern: '^[0-9a-fA-F]{32}$' } }
+    post:
+      operationId: revokeAgentBinding
+      x-service-access: denied
+      summary: Revoke the vinculo of the AGENT with this organization
+      description: >-
+        `agent.manage` (administrators of the organization and the global administrator). Ends ONLY the vinculo with THIS organization: its
+        sessions of this organization fall at the next frame, the identity and the vinculos with other organizations are untouched.
+        `409 agent_binding_not_revocable` when the vinculo is already revoked. Audit: `agent.binding_revoked`.
+        A fresh proof of the PERSON (DEC-139/140): `totp_code` while the second factor of the account is ON (consumed), the
+        `current_password` while it is OFF (the one that does not serve the account is ignored). A wrong or absent code is
+        `403 reauthentication_failed` and counts toward the lock (`429`); an absent password is `400 errors.current_password` =
+        `required` and counts nothing. A service token never proves a person (`403 service_token_not_allowed`). `If-Match` is the revision of the vinculo with the
+        organization (`412` when stale, `428` when absent) and `Idempotency-Key` is required: a replay answers what the first call
+        answered, with no new proof. An AGENT that is malformed, unknown or bound only to another organization is `404`.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+        - { $ref: '#/components/parameters/IfMatch' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AgentProof' }
+      responses:
+        '200':
+          description: The AGENT with the vinculo revoked; the revision does not move (the status does).
+          headers:
+            ETag: { schema: { type: string, example: '"3"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Agent' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '412': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '428': { $ref: '#/components/responses/Problem' }
+        '429': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/agents/{agentId}/revoke-identity:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: agentId, in: path, required: true, schema: { type: string, pattern: '^[0-9a-fA-F]{32}$' } }
+    post:
+      operationId: revokeAgentIdentity
+      x-service-access: denied
+      summary: Revoke the whole identity of the AGENT
+      description: >-
+        `agent.identity_revoke`: the global administrator ALONE (an administrator of an organization is `403`, even when the AGENT is bound only
+        to its organization). It ends EVERY certificate, EVERY vinculo (with every organization) and every open session of the identity, which is never
+        resurrected: the AGENT enrolls again as a new identity. `409 agent_identity_not_revocable` when the identity is already revoked or the vinculo with
+        this organization ended. Audit: `agent.identity_revoked`.
+        A fresh proof of the PERSON (DEC-139/140): `totp_code` while the second factor of the account is ON (consumed), the
+        `current_password` while it is OFF (the one that does not serve the account is ignored). A wrong or absent code is
+        `403 reauthentication_failed` and counts toward the lock (`429`); an absent password is `400 errors.current_password` =
+        `required` and counts nothing. A service token never proves a person (`403 service_token_not_allowed`). `If-Match` is the revision of the vinculo with the
+        organization (`412` when stale, `428` when absent) and `Idempotency-Key` is required: a replay answers what the first call
+        answered, with no new proof. An AGENT that is malformed, unknown or bound only to another organization is `404`.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+        - { $ref: '#/components/parameters/IfMatch' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AgentProof' }
+      responses:
+        '200':
+          description: The AGENT with the identity and the vinculo revoked.
+          headers:
+            ETag: { schema: { type: string, example: '"3"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Agent' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '412': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '428': { $ref: '#/components/responses/Problem' }
+        '429': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/agents/{agentId}/reconfirm-binding:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: agentId, in: path, required: true, schema: { type: string, pattern: '^[0-9a-fA-F]{32}$' } }
+    post:
+      operationId: reconfirmAgentBinding
+      x-service-access: denied
+      summary: Reconfirm a suspended vinculo of the AGENT
+      description: >-
+        `agent.manage`. A re-enrollment requested by another organization suspends the vinculos of the others until each one reconfirms: this is
+        that confirmation. `409 agent_binding_not_suspended` for a vinculo that is not suspended or an identity that is not active.
+        Audit: `agent.binding_reconfirmed`.
+        A fresh proof of the PERSON (DEC-139/140): `totp_code` while the second factor of the account is ON (consumed), the
+        `current_password` while it is OFF (the one that does not serve the account is ignored). A wrong or absent code is
+        `403 reauthentication_failed` and counts toward the lock (`429`); an absent password is `400 errors.current_password` =
+        `required` and counts nothing. A service token never proves a person (`403 service_token_not_allowed`). `If-Match` is the revision of the vinculo with the
+        organization (`412` when stale, `428` when absent) and `Idempotency-Key` is required: a replay answers what the first call
+        answered, with no new proof. An AGENT that is malformed, unknown or bound only to another organization is `404`.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+        - { $ref: '#/components/parameters/IfMatch' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AgentProof' }
+      responses:
+        '200':
+          description: The AGENT with the vinculo active again.
+          headers:
+            ETag: { schema: { type: string, example: '"3"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Agent' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '412': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '428': { $ref: '#/components/responses/Problem' }
+        '429': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/agents/{agentId}/reenrollment-grants:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: agentId, in: path, required: true, schema: { type: string, pattern: '^[0-9a-fA-F]{32}$' } }
+    post:
+      operationId: issueAgentReenrollmentGrant
+      x-service-access: denied
+      summary: Issue the grant that re-enrolls the AGENT with a new key pair
+      description: >-
+        `agent.manage`. Same ID and spool, new key pair: the AGENT presents the token once and its earlier certificates stop authenticating. The
+        identity must be active and its vinculo with the organization active or suspended (`409 agent_not_reenrollable`); with more than one vinculo only the
+        global administrator issues it (`403`). The secret is returned only on first success (`201`); a replay of the same key answers `200` with a null
+        token (revoke the grant and issue another if the answer was lost; the replay asks for a new proof too). The proof, the `Idempotency-Key`
+        (8 to 128 characters) and the 404 rule are those of `revokeAgentBinding`; it takes no `If-Match`: it creates a grant, it changes no revision. Audit: `agent.reenrollment_grant_issued`.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AgentReenrollmentInput' }
+      responses:
+        '201':
+          description: Grant created. The secret is present only in this response.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AgentEnrollmentGrantIssue' }
+        '200':
+          description: Idempotent replay; enrollment_token is null because secrets are not retained for redisplay.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AgentEnrollmentGrantIssue' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '429': { $ref: '#/components/responses/Problem' }
         '503': { $ref: '#/components/responses/Problem' }
   /organizations/{organizationId}/agents/{agentId}/bindings:
     parameters:
@@ -10300,7 +10478,7 @@ components:
         certificate_sha256: { type: string, pattern: '^[0-9a-f]{64}$' }
     Agent:
       type: object
-      required: [id, organization_id, label, binding_status, identity_status, bound_at_unix_seconds, binding_revoked_at_unix_seconds, presence, reported, storage, revision]
+      required: [id, organization_id, label, binding_status, identity_status, bound_at_unix_seconds, binding_revoked_at_unix_seconds, presence, reported, storage, certificate, revision]
       properties:
         id: { type: string, pattern: '^[0-9a-f]{32}$', description: 'The AGENT instance identifier.' }
         organization_id: { type: string }
@@ -10312,7 +10490,13 @@ components:
         presence: { $ref: '#/components/schemas/AgentPresence' }
         reported: { $ref: '#/components/schemas/AgentReported' }
         storage: { oneOf: [{ $ref: '#/components/schemas/AgentStorage' }, { type: 'null' }], description: 'The last state of the AGENT volume the AGENT itself reported (REQ-019, DEC-025); null while it never reported, and for a vinculo that is not active.' }
-        revision: { type: integer, minimum: 1, description: 'Revision of the vinculo with this organization; the ETag and the If-Match of `updateAgent`.' }
+        certificate: { oneOf: [{ $ref: '#/components/schemas/AgentCertificate' }, { type: 'null' }], description: 'The validity of the active certificate of the AGENT when the SERVER knows it (managed PKI, active vinculo); null otherwise (external PKI, or a vinculo that is not active).' }
+        revision: { type: integer, minimum: 1, description: 'Revision of the vinculo with this organization; the ETag and the If-Match of the label and of the lifecycle operations of the vinculo.' }
+    AgentCertificate:
+      type: object
+      required: [not_after_unix_seconds]
+      properties:
+        not_after_unix_seconds: { type: integer, description: 'End of the validity (epoch seconds) of the active certificate; the latest one while a renewal is not yet in use.' }
     AgentPresence:
       type: object
       required: [state, last_seen_at_unix_seconds]
@@ -10357,6 +10541,19 @@ components:
       properties:
         label: { type: string, minLength: 1, maxLength: 80 }
         clear_fields: { type: array, maxItems: 1, items: { type: string, enum: [label] } }
+    AgentProof:
+      type: object
+      additionalProperties: false
+      properties:
+        totp_code: { type: string, pattern: '^[0-9]{6}$', description: 'A fresh code of the person, required while the second factor of the account is ON; it is consumed.' }
+        current_password: { type: string, minLength: 1, maxLength: 1024, format: password, description: 'The current password of the person, required while the second factor of the account is OFF (DEC-139).' }
+    AgentReenrollmentInput:
+      type: object
+      additionalProperties: false
+      properties:
+        expires_in_seconds: { type: integer, minimum: 60, maximum: 86400, default: 1800 }
+        totp_code: { type: string, pattern: '^[0-9]{6}$', description: 'A fresh code of the person, required while the second factor of the account is ON; it is consumed.' }
+        current_password: { type: string, minLength: 1, maxLength: 1024, format: password, description: 'The current password of the person, required while the second factor of the account is OFF (DEC-139).' }
     AgentBinding:
       type: object
       required: [organization_id, agent_id, status, label, bound_at_unix_seconds, revoked_at_unix_seconds, revision]

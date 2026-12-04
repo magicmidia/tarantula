@@ -352,7 +352,7 @@ fn resolve_params(
 
 fn secret_field(op: &str) -> Option<&'static str> {
     match op {
-        "issueAgentEnrollmentGrant" => Some("enrollment_token"),
+        "issueAgentEnrollmentGrant" | "issueAgentReenrollmentGrant" => Some("enrollment_token"),
         "issueServiceAccountToken" => Some("token"),
         _ => None,
     }

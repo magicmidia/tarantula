@@ -195,6 +195,10 @@ Gerado de `protocol/admin.openapi.yaml` em 11/11/2026 (script ad hoc do autor do
 | `listAgents` | GET `/o/{o}/agents` | `tarantula agents list` | `settings.agents:list` | R |  |
 | `getAgent` | GET `/o/{o}/agents/{agentId}` | `tarantula agents get` | `settings.agents:view` | R |  |
 | `updateAgent` | PATCH `/o/{o}/agents/{agentId}` | `tarantula agents update` | `settings.agents:form` | R |  |
+| `revokeAgentBinding` | POST `/o/{o}/agents/{agentId}/revoke-binding` | `tarantula agents revoke-binding` | `settings.agents:confirm` | D |  |
+| `revokeAgentIdentity` | POST `/o/{o}/agents/{agentId}/revoke-identity` | `tarantula agents revoke-identity` | `settings.agents:confirm` | D |  |
+| `reconfirmAgentBinding` | POST `/o/{o}/agents/{agentId}/reconfirm-binding` | `tarantula agents reconfirm-binding` | `settings.agents:confirm` | D |  |
+| `issueAgentReenrollmentGrant` | POST `/o/{o}/agents/{agentId}/reenrollment-grants` | `tarantula agents reenroll` | `settings.agents:secret` | D |  |
 | `getAgentBindings` | GET `/o/{o}/agents/{agentId}/bindings` | `tarantula agents bindings` | `settings.agents:list` | R |  |
 | `getAgentLogs` | GET `/o/{o}/agents/{agentId}/logs` | `tarantula agents logs show` | `alerts.agent-logs:list` | R |  |
 | `downloadAgentLogs` | GET `/o/{o}/agents/{agentId}/logs/download` | `tarantula agents logs download` | — | R | E-TUI-1 |
@@ -390,7 +394,7 @@ Gerado de `protocol/admin.openapi.yaml` em 11/11/2026 (script ad hoc do autor do
 | `renewAutomationAuthorization` | PUT `/o/{o}/automation-authorizations/{authorizationId}` | `tarantula automation-authorizations renew` | `compliance.settings:form` | D |  |
 | `revokeAutomationAuthorization` | DELETE `/o/{o}/automation-authorizations/{authorizationId}` | `tarantula automation-authorizations revoke` | `compliance.settings:confirm` | D |  |
 
-Gerado por `tools/check_parity.py --tabela`: **284** operações, **283** com comando da CLI, **278** com tela da TUI, **7** isenções, **0** pendentes.
+Gerado por `tools/check_parity.py --tabela`: **288** operações, **287** com comando da CLI, **282** com tela da TUI, **7** isenções, **0** pendentes.
 <!-- parity:end -->
 
 Contagem (do mesmo script, 11/11/2026): **214** operações atuais com comando CLI (**214/214**); **211** com tela TUI e **3** isenções (`E-TUI-1`); 168 `R`, 46 `D`. Com a T2: **224** operações, **10** novas com comando e tela. O Gerente confere o total contra o lint do OpenAPI e a saída de `check_parity.py`, nunca contra este número.

@@ -1,5 +1,6 @@
 <?php
 
+use App\Http\Controllers\AgentAdminController;
 use App\Http\Controllers\AgentEnrollmentController;
 use App\Http\Controllers\AgentLogController;
 use App\Http\Controllers\AlertController;
@@ -90,6 +91,10 @@ Route::middleware([RequireServerSession::class, EnforcePasswordChange::class])->
     Route::get('/organizations/{organizationId}/agent-enrollment-grants', [AgentEnrollmentController::class, 'index'])->name('organizations.agent-enrollment.index');
     Route::post('/organizations/{organizationId}/agent-enrollment-grants', [AgentEnrollmentController::class, 'store'])->name('organizations.agent-enrollment.store');
     Route::delete('/organizations/{organizationId}/agent-enrollment-grants/{grantId}', [AgentEnrollmentController::class, 'destroy'])->name('organizations.agent-enrollment.destroy');
+    // A4: o AGENT da organização (rótulo, revogar o vínculo, reinscrever). O `agentId` é validado no controlador (o padrão global vem depois).
+    Route::patch('/organizations/{organizationId}/agents/{agentId}', [AgentAdminController::class, 'update'])->name('organizations.agents.update');
+    Route::post('/organizations/{organizationId}/agents/{agentId}/revoke-binding', [AgentAdminController::class, 'revokeBinding'])->name('organizations.agents.revoke-binding');
+    Route::post('/organizations/{organizationId}/agents/{agentId}/reenrollment-grants', [AgentAdminController::class, 'reenroll'])->name('organizations.agents.reenroll');
     Route::post('/organizations/{organizationId}/status-schedules', [StatusScheduleController::class, 'store'])->name('organizations.status-schedules.store');
     Route::patch('/organizations/{organizationId}/status-schedules/{scheduleId}', [StatusScheduleController::class, 'update'])->name('organizations.status-schedules.update');
     Route::delete('/organizations/{organizationId}/status-schedules/{scheduleId}', [StatusScheduleController::class, 'destroy'])->name('organizations.status-schedules.destroy');

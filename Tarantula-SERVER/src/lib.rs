@@ -2,6 +2,7 @@ pub mod agent_admin;
 pub mod agent_enroll_http;
 pub mod agent_enrollment;
 pub mod agent_lifecycle;
+pub mod agent_lifecycle_api;
 pub mod agent_logs;
 pub mod agent_logs_api;
 pub mod agents;

@@ -159,7 +159,7 @@ fn allowed(role: Role, capability: Capability) -> bool {
         // 03-T5: the SSH host keys decide which device receives a credential: administrators only.
         HostKeyRead | HostKeyManage => administrator,
         CredentialRead | CredentialManage | CredentialPolicyManage => administrator,
-        OrganizationManage => role.is_global(),
+        OrganizationManage | AgentIdentityRevoke => role.is_global(),
         CollectionRun | DiscoveryRun | TerminalOpen | ChangeApply => role.holds_grants(),
     }
 }
@@ -689,6 +689,10 @@ const ENDPOINTS: &[Endpoint] = &[
 /// must appear here or behind an `Endpoint` (see the header), or
 /// `every_capability_has_a_matrix_row_or_a_stated_reason` fails.
 const COVERED_ELSEWHERE: &[(Capability, &str)] = &[
+    (
+        Capability::AgentIdentityRevoke,
+        "POST .../agents/{agentId}/revoke-identity needs a person's proof: tests/agent_lifecycle_api.rs runs it role by role",
+    ),
     (
         Capability::OrganizationManage,
         "global-only organization routes check the global flag; role table in authorization.rs/roles.rs",

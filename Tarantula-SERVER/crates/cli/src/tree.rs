@@ -289,7 +289,10 @@ fn api_leaf(name: &str, cmd: &'static Cmd) -> Command {
                         .help("arquivo com o segredo (JSON; modo 0600 em Unix)"),
                 );
         }
-        "issueAgentEnrollmentGrant" | "issueServiceAccountToken" | "createTerminalSession" => {
+        "issueAgentEnrollmentGrant"
+        | "issueAgentReenrollmentGrant"
+        | "issueServiceAccountToken"
+        | "createTerminalSession" => {
             c = c.arg(
                 arg("secret-out")
                     .long("secret-out")
