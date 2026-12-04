@@ -48,6 +48,21 @@ class AgentAdminController extends Controller
         return $result instanceof RedirectResponse ? $result : $this->landing($organizationId, 'Vínculo revogado pelo SERVER. A organização deixa de receber este AGENT; para ligá-lo de novo, reinscreva-o.');
     }
 
+    public function reconfirmBinding(Request $request, string $organizationId, string $agentId, ServerApi $api): RedirectResponse
+    {
+        $input = $request->validate([
+            'revision' => ['required', 'integer', 'min:1'],
+            ...self::proofRules(),
+            'idempotency_key' => self::idempotencyKeyRules(),
+        ]);
+        $result = $this->relay($request, $api, 'POST', $this->path($organizationId, $agentId).'/reconfirm-binding', self::proof($input), [
+            'If-Match' => '"'.$input['revision'].'"',
+            'Idempotency-Key' => $input['idempotency_key'],
+        ], []);
+
+        return $result instanceof RedirectResponse ? $result : $this->landing($organizationId, 'Vínculo reconfirmado pelo SERVER. O AGENT volta a ser aceito por esta organização.');
+    }
+
     public function reenroll(Request $request, string $organizationId, string $agentId, ServerApi $api): RedirectResponse
     {
         $input = $request->validate([
@@ -149,6 +164,9 @@ class AgentAdminController extends Controller
         return match (true) {
             $code === 'reauthentication_failed' => ['proof', 'A confirmação está errada, vencida ou já foi usada. Espere o próximo código (ou confira a senha) e tente de novo.'],
             $code === 'reauthentication_locked' => ['proof', 'Confirmações erradas demais: a confirmação está bloqueada.'.$wait],
+            $code === 'mfa_required' => ['proof', 'Esta ação exige o segundo fator ligado na sua conta. Ligue-o em Segurança e tente de novo.'],
+            $code === 'organization_second_factor_required' => ['agent', 'Esta organização exige o segundo fator ligado na sua conta para qualquer ação. Ligue-o em Segurança.'],
+            $code === 'agent_binding_not_suspended' => ['agent', 'Só um vínculo suspenso de uma identidade ativa é reconfirmado.'],
             $code === 'agent_binding_not_revocable' => ['agent', 'O vínculo deste AGENT com a organização já está revogado.'],
             $code === 'agent_not_reenrollable' => ['agent', 'Só um AGENT com identidade ativa e vínculo ativo ou suspenso nesta organização pode ser reinscrito.'],
             $code === 'agent_binding_not_active' => ['agent', 'O vínculo deste AGENT não está ativo: o rótulo não muda.'],

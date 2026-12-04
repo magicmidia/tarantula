@@ -36,9 +36,10 @@ function storeKey(key: string | null): void { try { if (key) sessionStorage.setI
 const form = useForm({ expires_in_seconds: 1800, idempotency_key: storedKey() ?? window.crypto.randomUUID() });
 storeKey(form.idempotency_key);
 const errors = computed(() => form.errors as Record<string, string>);
-const action = ref<{ kind: 'label' | 'revoke' | 'reenroll'; agent: AgentView } | null>(null);
+const action = ref<{ kind: 'label' | 'revoke' | 'reconfirm' | 'reenroll'; agent: AgentView } | null>(null);
 const agentName = (agent: AgentView) => agent.label ?? `AGENT ${agent.id.slice(0, 8)}`;
 const canRelabel = (agent: AgentView) => agent.binding_status === 'active';
+const canReconfirm = (agent: AgentView) => agent.binding_status === 'suspended' && agent.identity_status === 'active';
 const canRevoke = (agent: AgentView) => agent.binding_status !== 'revoked';
 const canReenroll = (agent: AgentView) => agent.identity_status === 'active' && agent.binding_status !== 'revoked';
 
@@ -122,9 +123,10 @@ const STATUS: Record<Grant['status'], { label: string; tone: Tone }> = {
             <span role="cell"><StatusPill v-if="storagePill(agent.storage)" v-bind="storagePill(agent.storage)!" :title="`${agent.storage!.free_mib} MiB livres${agent.storage!.collection_paused ? ' · novas coletas pausadas' : ''} · informado ${ago(agent.storage!.reported_at_unix_seconds, nowSeconds) ?? ''}`" /><template v-else>não informado</template></span>
             <span role="cell"><template v-if="agent.certificate_not_after_unix_seconds !== null"><StatusPill v-if="agent.certificate_not_after_unix_seconds <= nowSeconds" tone="err" label="Vencido" /><template v-else><span class="only-mobile">Vence </span>{{ formatTime(agent.certificate_not_after_unix_seconds) }}</template></template><template v-else>não informada</template></span>
             <span class="c-action" role="cell">
-              <Dropdown v-if="canRelabel(agent) || canRevoke(agent) || canReenroll(agent)" :label="`Ações de ${agentName(agent)}`" menu>
+              <Dropdown v-if="canRelabel(agent) || canReconfirm(agent) || canRevoke(agent) || canReenroll(agent)" :label="`Ações de ${agentName(agent)}`" menu>
                 <template #default="{ close }">
                   <button v-if="canRelabel(agent)" class="menu-item" type="button" role="menuitem" @click="close(); action = { kind: 'label', agent }">Editar rótulo</button>
+                  <button v-if="canReconfirm(agent)" class="menu-item" type="button" role="menuitem" @click="close(); action = { kind: 'reconfirm', agent }">Reconfirmar vínculo</button>
                   <button v-if="canReenroll(agent)" class="menu-item" type="button" role="menuitem" @click="close(); action = { kind: 'reenroll', agent }">Reinscrever</button>
                   <button v-if="canRevoke(agent)" class="menu-item" type="button" role="menuitem" data-danger @click="close(); action = { kind: 'revoke', agent }">Revogar vínculo</button>
                 </template>

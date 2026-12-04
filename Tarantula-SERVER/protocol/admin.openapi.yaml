@@ -3076,7 +3076,7 @@ paths:
         `current_password` while it is OFF (the one that does not serve the account is ignored). A wrong or absent code is
         `403 reauthentication_failed` and counts toward the lock (`429`); an absent password is `400 errors.current_password` =
         `required` and counts nothing. A service token never proves a person (`403 service_token_not_allowed`). `If-Match` is the revision of the vinculo with the
-        organization (`412` when stale, `428` when absent) and `Idempotency-Key` is required: a replay answers what the first call
+        organization (`412` when stale, `428` when absent); that revision moves only with the label, so it guards the label as the caller read it, not the status of the vinculo (the status is guarded by the `409` preconditions) and `Idempotency-Key` is required: a replay answers what the first call
         answered, with no new proof. An AGENT that is malformed, unknown or bound only to another organization is `404`.
       security: [{ bearerAuth: [] }]
       parameters:
@@ -3122,7 +3122,7 @@ paths:
         `current_password` while it is OFF (the one that does not serve the account is ignored). A wrong or absent code is
         `403 reauthentication_failed` and counts toward the lock (`429`); an absent password is `400 errors.current_password` =
         `required` and counts nothing. A service token never proves a person (`403 service_token_not_allowed`). `If-Match` is the revision of the vinculo with the
-        organization (`412` when stale, `428` when absent) and `Idempotency-Key` is required: a replay answers what the first call
+        organization (`412` when stale, `428` when absent); that revision moves only with the label, so it guards the label as the caller read it, not the status of the vinculo (the status is guarded by the `409` preconditions) and `Idempotency-Key` is required: a replay answers what the first call
         answered, with no new proof. An AGENT that is malformed, unknown or bound only to another organization is `404`.
       security: [{ bearerAuth: [] }]
       parameters:
@@ -3167,7 +3167,7 @@ paths:
         `current_password` while it is OFF (the one that does not serve the account is ignored). A wrong or absent code is
         `403 reauthentication_failed` and counts toward the lock (`429`); an absent password is `400 errors.current_password` =
         `required` and counts nothing. A service token never proves a person (`403 service_token_not_allowed`). `If-Match` is the revision of the vinculo with the
-        organization (`412` when stale, `428` when absent) and `Idempotency-Key` is required: a replay answers what the first call
+        organization (`412` when stale, `428` when absent); that revision moves only with the label, so it guards the label as the caller read it, not the status of the vinculo (the status is guarded by the `409` preconditions) and `Idempotency-Key` is required: a replay answers what the first call
         answered, with no new proof. An AGENT that is malformed, unknown or bound only to another organization is `404`.
       security: [{ bearerAuth: [] }]
       parameters:

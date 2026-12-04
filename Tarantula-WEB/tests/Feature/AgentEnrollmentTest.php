@@ -166,6 +166,27 @@ class AgentEnrollmentTest extends TestCase
         $this->post('/organizations/org-1/agents/zz/revoke-binding', ['revision' => 3, 'idempotency_key' => 'revoke-binding-003'])->assertNotFound();
     }
 
+    public function test_reconfirming_forwards_revision_key_and_proof_and_names_the_second_factor_refusals(): void
+    {
+        $id = str_repeat('a', 32);
+        Http::fake(["*/api/v1/organizations/org-1/agents/$id/reconfirm-binding" => Http::sequence()
+            ->push($this->agent($id), 200)
+            ->push(['code' => 'mfa_required', 'status' => 403], 403)
+            ->push(['code' => 'organization_second_factor_required', 'status' => 403], 403)]);
+        $session = ['server_token' => str_repeat('c', 64)];
+        $body = ['revision' => 3, 'totp_code' => '123456', 'idempotency_key' => 'reconfirm-0001'];
+
+        $this->withSession($session)->post("/organizations/org-1/agents/$id/reconfirm-binding", $body)
+            ->assertRedirect('/organizations/org-1/agent-enrollment-grants')->assertSessionHas('success');
+        Http::assertSent(fn ($request) => str_contains($request->url(), '/reconfirm-binding') && $request->hasHeader('If-Match', '"3"')
+            && $request->hasHeader('Idempotency-Key', 'reconfirm-0001') && $request->data() === ['totp_code' => '123456']);
+
+        $this->withSession($session)->post("/organizations/org-1/agents/$id/reconfirm-binding", $body)
+            ->assertSessionHasErrors(['proof' => 'Esta ação exige o segundo fator ligado na sua conta. Ligue-o em Segurança e tente de novo.']);
+        $this->withSession($session)->post("/organizations/org-1/agents/$id/reconfirm-binding", $body)
+            ->assertSessionHasErrors('agent');
+    }
+
     public function test_reenrolling_flashes_the_secret_once_and_a_replay_shows_none(): void
     {
         $id = str_repeat('a', 32);

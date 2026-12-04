@@ -9,7 +9,7 @@ import { reauthBody, reauthIssue, reauthLabel, reauthValid, useFactorOn } from '
 
 // As três ações sobre um AGENT da organização. Quem pode, a revisão, o estado e a prova são decididos pelo SERVER; a tela só repassa e mostra a
 // resposta dele. A prova (código ou senha) vai ao SERVER uma vez e é esvaziada ao fim de cada envio (nunca entra na chave de idempotência).
-type Kind = 'label' | 'revoke' | 'reenroll';
+type Kind = 'label' | 'revoke' | 'reconfirm' | 'reenroll';
 type Agent = { id: string; label: string | null; revision: number };
 const props = defineProps<{ kind: Kind; organizationId: string; agent: Agent }>();
 const emit = defineEmits<{ close: [] }>();
@@ -23,6 +23,7 @@ const name = computed(() => props.agent.label ?? `AGENT ${props.agent.id.slice(0
 const COPY: Record<Kind, { title: string; button: string }> = {
   label: { title: 'Rótulo do AGENT', button: 'Salvar rótulo' },
   revoke: { title: 'Revogar vínculo', button: 'Revogar vínculo' },
+  reconfirm: { title: 'Reconfirmar vínculo', button: 'Reconfirmar vínculo' },
   reenroll: { title: 'Reinscrever AGENT', button: 'Emitir grant de reinscrição' },
 };
 
@@ -32,13 +33,13 @@ async function submit() {
   const base = `/organizations/${encodeURIComponent(props.organizationId)}/agents/${encodeURIComponent(props.agent.id)}`;
   const scope = `agent:${props.kind}:${props.agent.id}`;
   const content = props.kind === 'label' ? { label: form.label.trim(), revision: props.agent.revision }
-    : props.kind === 'revoke' ? { revision: props.agent.revision } : { expires_in_seconds: form.expires_in_seconds };
+    : props.kind === 'revoke' || props.kind === 'reconfirm' ? { revision: props.agent.revision } : { expires_in_seconds: form.expires_in_seconds };
   const key = await idempotencyKey(scope, content);
   const body = { ...content, ...(needsProof.value ? reauthBody(factorOn.value, form.proof) : {}), idempotency_key: key };
   const options = { preserveScroll: true, onSuccess: () => { forgetIdempotencyKey(scope); emit('close'); }, onFinish: () => form.reset('proof') };
   const send = form.transform(() => body);
   if (props.kind === 'label') send.patch(base, options);
-  else send.post(props.kind === 'revoke' ? `${base}/revoke-binding` : `${base}/reenrollment-grants`, options);
+  else send.post(props.kind === 'revoke' ? `${base}/revoke-binding` : props.kind === 'reconfirm' ? `${base}/reconfirm-binding` : `${base}/reenrollment-grants`, options);
 }
 </script>
 
@@ -53,6 +54,7 @@ async function submit() {
           <FieldError :id="`${id}-label-error`" :message="errors.label" />
         </div>
         <p v-else-if="kind === 'revoke'" class="notice wide" data-tone="err">Revogar o vínculo encerra a relação deste AGENT com a organização: as sessões dele aqui caem no próximo quadro e o que ele ainda guarda para esta organização não é mais aceito. A identidade e os vínculos com outras organizações não mudam. Para ligar o AGENT de novo, reinscreva-o.</p>
+        <p v-else-if="kind === 'reconfirm'" class="notice wide" data-tone="warn">O vínculo foi suspenso porque outra organização reinscreveu este AGENT (novo par de chaves). Reconfirme só se você reconhece essa reinscrição: o AGENT volta a ser aceito por esta organização.</p>
         <template v-else>
           <div class="field wide">
             <label :for="`${id}-ttl`">Validade do grant (segundos)</label>

@@ -94,6 +94,7 @@ Route::middleware([RequireServerSession::class, EnforcePasswordChange::class])->
     // A4: o AGENT da organização (rótulo, revogar o vínculo, reinscrever). O `agentId` é validado no controlador (o padrão global vem depois).
     Route::patch('/organizations/{organizationId}/agents/{agentId}', [AgentAdminController::class, 'update'])->name('organizations.agents.update');
     Route::post('/organizations/{organizationId}/agents/{agentId}/revoke-binding', [AgentAdminController::class, 'revokeBinding'])->name('organizations.agents.revoke-binding');
+    Route::post('/organizations/{organizationId}/agents/{agentId}/reconfirm-binding', [AgentAdminController::class, 'reconfirmBinding'])->name('organizations.agents.reconfirm-binding');
     Route::post('/organizations/{organizationId}/agents/{agentId}/reenrollment-grants', [AgentAdminController::class, 'reenroll'])->name('organizations.agents.reenroll');
     Route::post('/organizations/{organizationId}/status-schedules', [StatusScheduleController::class, 'store'])->name('organizations.status-schedules.store');
     Route::patch('/organizations/{organizationId}/status-schedules/{scheduleId}', [StatusScheduleController::class, 'update'])->name('organizations.status-schedules.update');
