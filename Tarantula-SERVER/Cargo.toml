@@ -53,6 +53,8 @@ zeroize = { version = "=1.9.1", features = ["alloc"] }
 libc = "=0.2.190"
 
 [target.'cfg(windows)'.dependencies]
+# OND-07 (DEC-126 #2): servico do Windows (SCM). Crate do proprio workspace; traz `windows-service`.
+tarantula-winsvc = { path = "crates/winsvc" }
 windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
 
 [dev-dependencies]

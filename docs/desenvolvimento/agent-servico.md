@@ -116,7 +116,7 @@ Criação da credencial (32 bytes aleatórios): `head -c 32 /dev/urandom | syste
 
 ### Windows
 
-`run` roda em primeiro plano e já trata Ctrl+C, Ctrl+Break, fechamento de console e desligamento do sistema. Execute `init` e `run` com a mesma conta (DPAPI). **Serviço SCM (`sc.exe`) não implementado**: exige `StartServiceCtrlDispatcher` e prova com `sc create`, que precisa de elevação e altera configuração do sistema; o ambiente de desenvolvimento não está elevado. Proposta: adotar a crate `windows-service` (MIT/Apache-2.0; não é criptografia nem rede; não está no cache offline atual) ou código sobre `windows-sys` já presente, na tarefa 07, com prova em Windows Server 2025.
+`run` roda em primeiro plano e já trata Ctrl+C, Ctrl+Break, fechamento de console e desligamento do sistema. Execute `init` e `run` com a mesma conta (DPAPI). **Serviço SCM**: implementado em OND-07 (A5) com `tarantula-agent service install|uninstall|start|stop|status|init` e `run --service`, sobre a crate `windows-service` (DEC-126 #2); uso e limites em `docs/operacao/instalacao.md` (seção Windows). Ciclo contra o SCM real não provado neste ambiente (sem elevação) e nenhuma prova em Windows Server 2025.
 
 ## Testes dependentes da plataforma
 

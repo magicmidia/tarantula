@@ -151,7 +151,7 @@ cp env.example .env
 
 ## Windows
 
-**O que existe:** o binário `tarantula-agent` compila e roda no Windows; `run` trata Ctrl+C, Ctrl+Break, fechamento do console e desligamento do sistema; o segredo mestre é protegido por **DPAPI** (`init` cria `master-key.dpapi` na conta que executará o AGENT; `run` nunca cria nem substitui o segredo mestre). Execute `init` e `run` com a **mesma conta**. A CLI `tarantula` roda no Windows (credencial armazenada com DPAPI).
+**O que existe:** os binários `tarantula-agent` e `tarantula-server` compilam e rodam no Windows (serviço do SCM na subseção abaixo); `run` trata Ctrl+C, Ctrl+Break, fechamento do console e desligamento do sistema; o segredo mestre é protegido por **DPAPI** (`init` cria `master-key.dpapi` na conta que executará o AGENT; `run` nunca cria nem substitui o segredo mestre). Execute `init` e `run` com a **mesma conta**. A CLI `tarantula` roda no Windows (credencial armazenada com DPAPI).
 
 ```powershell
 tarantula-agent init --config C:\ProgramData\Tarantula\agent.toml
@@ -161,7 +161,40 @@ tarantula-agent run --config C:\ProgramData\Tarantula\agent.toml
 
 (Os caminhos do exemplo são ilustrativos; o `state_dir` e o `root_certificate` precisam ser caminhos absolutos que o validador aceita. Apague `token.txt` logo depois: o token é de uso único, mas vale até expirar.)
 
-**O que NÃO existe:** **serviço do Windows (SCM)** não está implementado (a crate `windows-service` foi aprovada pela política P-01 em DEC-126, mas não há código nem prova); **não há `.msi`**: o instalador depende de o responsável aceitar o EULA do WiX (DEC-133) e a tarefa 07-T3 não foi executada; a **ACL** do diretório de estado não é definida pelo produto (instalador pendente) e `--token-file` do `enroll` **não confere a ACL** (use `--token-stdin`); não há SERVER como serviço do Windows nem prova em **Windows Server 2025** (Core ou Desktop Experience) nem no Windows 11 como combinação da matriz. A WEB em Windows está fora da matriz (DEC-133). Sem um gerenciador de serviço, um `run` em primeiro plano **não reinicia sozinho**.
+### Serviço do Windows (SCM)
+
+Para rodar como serviço (partida automática com o sistema, reinício em falha), use `service` no próprio executável, num PowerShell **elevado** (criar serviço exige Administrador). `tarantula-agent` e `tarantula-server` têm os mesmos verbos; o nome padrão do serviço é o do executável (`--name` troca). **Instale o binário antes num diretório que só Administradores gravam** (por exemplo `C:\Program Files\Tarantula\`): o `install` recusa um executável, ou o diretório dele, que dê escrita ou exclusão a alguém fora de SYSTEM, Administradores e TrustedInstaller (quem pudesse trocar o binário viraria a conta do serviço).
+
+```powershell
+# AGENT: a conta do serviço é a virtual NT SERVICE\tarantula-agent. O state_dir da configuração NÃO deve existir
+# (o install o cria já protegido) ou deve existir VAZIO e de dono SYSTEM/Administradores.
+tarantula-agent service install --config C:\ProgramData\Tarantula\agent.toml
+tarantula-agent service init                 # cria o segredo mestre (DPAPI) COMO a conta do serviço
+# coloque o token de inscrição (uso único) em <state_dir>\enroll.token (só Administradores gravam ali)
+tarantula-agent service enroll               # a conta do serviço lê o arquivo, inscreve e o APAGA
+tarantula-agent service start
+tarantula-agent service status               # running ou stopped, com o código de saída
+tarantula-agent service stop
+tarantula-agent service uninstall            # remove o serviço, sem apagar dados nem ACL
+
+# SERVER (Windows Server 2025): variáveis de ambiente num arquivo CHAVE=VALOR (segredos!) e um diretório de dados
+tarantula-server service install --env-file C:\ProgramData\Tarantula\server.env --data-dir C:\ProgramData\Tarantula\server
+tarantula-server service start
+```
+
+O que o `install` faz: registra o serviço (**partida automática**; conta **`NT SERVICE\<nome>`** por padrão, sem senha e sem privilégios de SYSTEM; `--account` aceita outra conta embutida ou gMSA, nunca senha); configura **reinício em falha** (30 s, 2 min e 10 min, o último repetido; o contador zera após 1 dia sem falha; saída com erro também conta); e protege o `state_dir` e a configuração do AGENT (ou o `--data-dir` e o `--env-file` do SERVER): **DACL protegida (sem herança) só com SYSTEM, Administradores e o SID do próprio serviço** (`NT SERVICE\<nome>`, nunca o da conta que ele usa), **dono SYSTEM ou Administradores** e **diretório pai que não-administradores não possam substituir nem apagar** (criar subpastas, como o `C:\ProgramData` permite, não conta). O diretório é criado **já com dono e DACL** (`CreateDirectoryW` com descritor de segurança), nunca existe herdado nem por um instante. Antes de criar o serviço o `install` **recusa**: executável ou diretório dele graváveis por terceiros; caminho existente de dono diferente de SYSTEM/Administradores (`icacls <caminho> /setowner Administrators`); diretório existente **não vazio**; pai inseguro; e, no SERVER, `TARANTULA_PKI_DIR` ou `TARANTULA_ARTIFACT_DIR` no `--env-file` que não sejam caminhos absolutos **dentro do `--data-dir`** (a ACL só cobre esse diretório; coloque-os lá). Se a ACL falhar depois de criado, o serviço é removido. A mesma regra (DACL, dono e pai, mais os dois diretórios do SERVER) é **conferida em todo arranque**; qualquer desvio impede a subida (saída `14`, no Event Log). Os SIDs são comparados em forma binária, não pelo texto SDDL. É o equivalente da recusa do Linux a diretório acessível por grupo/outros.
+
+Como roda: o SCM inicia `run --service` (AGENT) / `serve --service` (SERVER); Stop e desligamento do sistema seguem **o mesmo caminho de encerramento limpo** do Ctrl+C/SIGTERM (`stop_signal_received` com `signal=SCM_STOP`), e o checkpoint do SCM anda enquanto o encerramento durar. Esses dois comandos **só funcionam sob o SCM** (em primeiro plano use `run`/`serve`). Logs: stderr/stdout vão para **`service.log`** no `state_dir` (AGENT) ou no `--data-dir` (SERVER), uma geração anterior em `service.log.1` ao passar de 10 MiB [fonte: Tarantula-SERVER/crates/winsvc/src/logging.rs "ROTATE_AT_BYTES: u64 = 10 * 1024 * 1024"]; o ciclo de vida (iniciado, parado, falha com código) vai também ao **Event Log** (Application, fonte = nome do serviço; sem arquivo de mensagens registrado, o texto aparece como "string de inserção").
+
+Notas:
+- **DPAPI é por conta.** O segredo mestre do AGENT só abre na conta que o criou; por isso `service init` e `service enroll` iniciam o serviço **uma vez** com um argumento de partida (`--init-master-key` / `--enroll`; não ficam na configuração), fazem a tarefa sob `NT SERVICE\<nome>` e param. O **token nunca vai em argumento**: `service enroll` lê `<state_dir>\enroll.token` (diretório já protegido) e **apaga o arquivo depois da tentativa**, com sucesso ou não (o token é de uso único; recopie para tentar de novo). Não rode `init`/`enroll` do prompt para um AGENT que será serviço. `time reset-anchor` também abre o segredo: rode-o como a conta do serviço (sem atalho hoje).
+- A conta do serviço precisa **ler** o executável; o `install` não altera o executável. A configuração do AGENT passa a ser legível só por SYSTEM, Administradores e o serviço (edite-a como Administrador).
+- O **`--env-file` do SERVER** não é expandido nem aceita aspas (`CHAVE=VALOR`, `#` comenta); `*_FILE` do contêiner não se aplica. Ele guarda segredos: a ACL restrita é obrigatória e não é negociável. O SERVER no Windows continua só em loopback (`TARANTULA_SERVER_BIND`).
+- Event Log e `service.log` não substituem o `/metrics` nem o envio de logs do AGENT ao SERVER.
+
+**Provado e não provado.** Provado (testes, `cargo test -p tarantula-winsvc`): parse dos verbos e flags; DACL montada; regras de ACL sobre SIDs binários (terceiro, herança, DACL nula, dono errado, ACE de tipo desconhecido, `LocalService` não é o SID do serviço); regras de executável e pai (leitura passa, escrita/exclusão não); diretório não vazio recusado; criação com dono e DACL e restrição de arquivo num diretório real do Windows. **Não provado** neste ambiente: o ciclo contra o SCM real (`install`, `init`, `enroll`, `start`, `stop`, `uninstall`), o reinício em falha, a criação com dono Administradores e `icacls` do resultado, que exigem PowerShell elevado (comando da prova em `docs/arquitetura/ond07/07-A5-servico-windows.md`); **nenhuma prova em Windows Server 2025** (Core ou Desktop Experience).
+
+**O que NÃO existe:** **não há `.msi`**: o instalador depende de o responsável aceitar o EULA do WiX (DEC-133) e a tarefa 07-T3 não foi executada; `--token-file` do `enroll` em primeiro plano **não confere a ACL** (use `--token-stdin`); a WEB em Windows está fora da matriz (DEC-133). Sem `service install`, um `run` em primeiro plano **não reinicia sozinho**.
 
 ## Primeira subida
 

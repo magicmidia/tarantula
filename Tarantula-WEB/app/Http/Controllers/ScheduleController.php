@@ -85,47 +85,31 @@ class ScheduleController extends Controller
 
     public function store(Request $request, string $organizationId, ServerApi $api): RedirectResponse
     {
-        $validator = Validator::make($request->all(), [
-            'name' => ['required', 'string', 'max:120'], 'kind' => ['required', 'in:config,facts,policy_evaluation'],
-            'model_sha256' => ['required_unless:kind,policy_evaluation', 'nullable', 'string', 'regex:/^[0-9a-f]{64}$/D'],
-            'policy_id' => ['nullable', 'string', 'regex:/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/D'],
-            'target_kind' => ['required_unless:kind,policy_evaluation', 'nullable', 'in:asset,filter'], 'asset_id' => ['nullable', 'string', 'regex:/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/D'],
-            'site_id' => ['nullable', 'string', 'max:64'], 'tag' => ['nullable', 'string', 'max:64'], 'model' => ['nullable', 'string', 'max:120'],
-            'cadence_type' => ['required', 'in:cron,interval'], 'expression' => ['required_if:cadence_type,cron', 'nullable', 'string', 'max:128'],
-            'time_zone' => ['required_if:cadence_type,cron', 'nullable', 'string', 'max:64'], 'seconds' => ['required_if:cadence_type,interval', 'nullable', 'integer', 'between:60,31622400'],
-            'valid_days' => ['required', 'integer', 'between:1,365'], 'idempotency_key' => self::idempotencyKeyRules(),
-        ]);
-        if ($validator->fails()) {
-            return back()->withErrors($validator->errors());
+        $built = $this->scheduleBody($request, false);
+        if ($built instanceof RedirectResponse) {
+            return $built;
         }
-        $input = $validator->validated();
-        $body = ['name' => $input['name'], 'kind' => $input['kind'], 'valid_for_seconds' => (int) $input['valid_days'] * 86400,
-            'cadence' => $input['cadence_type'] === 'cron' ? ['type' => 'cron', 'expression' => $input['expression'], 'time_zone' => $input['time_zone']] : ['type' => 'interval', 'seconds' => (int) $input['seconds']]];
-        if ($input['kind'] === 'policy_evaluation') {
-            if (($input['policy_id'] ?? '') !== '') {
-                $body['policy_id'] = $input['policy_id'];
-            }
-        } else {
-            $body['model_sha256'] = $input['model_sha256'];
-            if ($input['target_kind'] === 'asset') {
-                if (($input['asset_id'] ?? '') === '') {
-                    return back()->withErrors(['target' => 'Escolha o dispositivo.']);
-                }
-                $body['asset_id'] = $input['asset_id'];
-            } else {
-                $filter = array_filter(['site_id' => $input['site_id'] ?? null, 'tag' => $input['tag'] ?? null, 'model' => $input['model'] ?? null], fn ($v) => is_string($v) && $v !== '');
-                if ($filter === []) {
-                    return back()->withErrors(['target' => 'Informe ao menos um critério do filtro (site, etiqueta ou modelo).']);
-                }
-                $body['filter'] = $filter;
-            }
-        }
-
+        [$body, $input] = $built;
         $response = $this->mutateV4($request, $api, 'POST', $this->base($organizationId).'/schedules', $body, ['Idempotency-Key' => $input['idempotency_key']], 'schedule', self::SCHEDULE_FIELDS, [
             ...$this->problems(),
         ]);
 
         return $response instanceof RedirectResponse ? $response : back()->with('success', 'Agenda criada no SERVER. Ela só roda dentro da validade da autorização que você deu ao criá-la.');
+    }
+
+    /** Editar = `replaceSchedule`: a definição inteira com a revisão (`If-Match`) e uma NOVA autorização do administrador. O tipo não muda. */
+    public function update(Request $request, string $organizationId, string $scheduleId, ServerApi $api): RedirectResponse
+    {
+        $built = $this->scheduleBody($request, true);
+        if ($built instanceof RedirectResponse) {
+            return $built;
+        }
+        [$body, $input] = $built;
+        $response = $this->mutateV4($request, $api, 'PUT', $this->base($organizationId).'/schedules/'.rawurlencode($scheduleId), $body, [
+            'If-Match' => '"'.$input['revision'].'"', 'Idempotency-Key' => $input['idempotency_key'],
+        ], 'schedule', self::SCHEDULE_FIELDS, $this->problems());
+
+        return $response instanceof RedirectResponse ? $response : back()->with('success', 'Agenda atualizada no SERVER (nova revisão) com uma nova autorização sua, pela validade informada.');
     }
 
     public function pause(Request $request, string $organizationId, string $scheduleId, ServerApi $api): RedirectResponse
@@ -217,6 +201,48 @@ class ScheduleController extends Controller
             ($ifMatch ? ['If-Match' => '"'.$input['revision'].'"'] : []) + ['Idempotency-Key' => $input['idempotency_key']], 'schedule', ['valid_for_seconds' => 'valid_days'], $this->problems());
 
         return $response instanceof RedirectResponse ? $response : back()->with('success', $message);
+    }
+
+    /** @return array{0:array<string,mixed>,1:array<string,mixed>}|RedirectResponse */
+    private function scheduleBody(Request $request, bool $replacing): array|RedirectResponse
+    {
+        $validator = Validator::make($request->all(), [
+            'name' => ['required', 'string', 'max:120'], 'kind' => ['required', 'in:config,facts,policy_evaluation'],
+            'model_sha256' => ['required_unless:kind,policy_evaluation', 'nullable', 'string', 'regex:/^[0-9a-f]{64}$/D'],
+            'policy_id' => ['nullable', 'string', 'regex:/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/D'],
+            'target_kind' => ['required_unless:kind,policy_evaluation', 'nullable', 'in:asset,filter'], 'asset_id' => ['nullable', 'string', 'regex:/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/D'],
+            'site_id' => ['nullable', 'string', 'max:64'], 'tag' => ['nullable', 'string', 'max:64'], 'model' => ['nullable', 'string', 'max:120'],
+            'cadence_type' => ['required', 'in:cron,interval'], 'expression' => ['required_if:cadence_type,cron', 'nullable', 'string', 'max:128'],
+            'time_zone' => ['required_if:cadence_type,cron', 'nullable', 'string', 'max:64'], 'seconds' => ['required_if:cadence_type,interval', 'nullable', 'integer', 'between:60,31622400'],
+            'valid_days' => ['required', 'integer', 'between:1,365'], 'revision' => [$replacing ? 'required' : 'nullable', 'integer', 'min:1'], 'idempotency_key' => self::idempotencyKeyRules(),
+        ]);
+        if ($validator->fails()) {
+            return back()->withErrors($validator->errors());
+        }
+        $input = $validator->validated();
+        $body = ['name' => $input['name'], 'kind' => $input['kind'], 'valid_for_seconds' => (int) $input['valid_days'] * 86400,
+            'cadence' => $input['cadence_type'] === 'cron' ? ['type' => 'cron', 'expression' => $input['expression'], 'time_zone' => $input['time_zone']] : ['type' => 'interval', 'seconds' => (int) $input['seconds']]];
+        if ($input['kind'] === 'policy_evaluation') {
+            if (($input['policy_id'] ?? '') !== '') {
+                $body['policy_id'] = $input['policy_id'];
+            }
+        } else {
+            $body['model_sha256'] = $input['model_sha256'];
+            if ($input['target_kind'] === 'asset') {
+                if (($input['asset_id'] ?? '') === '') {
+                    return back()->withErrors(['target' => 'Escolha o dispositivo.']);
+                }
+                $body['asset_id'] = $input['asset_id'];
+            } else {
+                $filter = array_filter(['site_id' => $input['site_id'] ?? null, 'tag' => $input['tag'] ?? null, 'model' => $input['model'] ?? null], fn ($v) => is_string($v) && $v !== '');
+                if ($filter === []) {
+                    return back()->withErrors(['target' => 'Informe ao menos um critério do filtro (site, etiqueta ou modelo).']);
+                }
+                $body['filter'] = $filter;
+            }
+        }
+
+        return [$body, $input];
     }
 
     /** @return array{0:array<string,mixed>,1:array<string,mixed>}|RedirectResponse */

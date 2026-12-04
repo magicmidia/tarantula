@@ -74,8 +74,15 @@ watch(() => props.list.data, () => {
   confirming.value = fresh ? { ...c, schedule: fresh } : null;
 });
 
-const scheduleDialog = ref(false);
-function openSchedule() { scheduleDialog.value = true; router.reload({ only: ['pickers'] }); }
+const scheduleDialog = ref<{ schedule: Schedule | null } | null>(null);
+function openSchedule(schedule: Schedule | null = null) { scheduleDialog.value = { schedule }; router.reload({ only: ['pickers'] }); }
+
+function reopenSchedule() {
+  const id = scheduleDialog.value?.schedule?.id;
+  scheduleDialog.value = null;
+  const fresh = schedules.value.find((s) => s.id === id);
+  if (fresh) nextTick(() => { scheduleDialog.value = { schedule: fresh }; });
+}
 
 // --- janelas ---
 const windowDialog = ref<{ window: ChangeWindow | null; notice?: string } | null>(null);
@@ -103,7 +110,7 @@ function reopenWindow(id: string, notice: string) { windowDialog.value = null; c
           </div>
           <div class="w4-bar-group">
             <Link class="ui-btn ui-btn-outline" :href="`${base}/status-schedules`" title="As agendas de status do AGENT têm tela própria">Agendas de status (legado)</Link>
-            <button v-if="caps.admin" class="ui-btn ui-btn-primary" type="button" @click="openSchedule"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg>Nova agenda</button>
+            <button v-if="caps.admin" class="ui-btn ui-btn-primary" type="button" @click="openSchedule()"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg>Nova agenda</button>
           </div>
         </div>
         <div v-if="list.state === 'forbidden'" class="state" role="status"><strong>Sem permissão para ver as agendas</strong><span>O SERVER não liberou a leitura para a sua conta (sem vínculo ativo, ou organização suspensa).</span></div>
@@ -127,6 +134,7 @@ function reopenWindow(id: string, notice: string) { windowDialog.value = null; c
                 <span class="switch-track" aria-hidden="true"></span>
               </label>
               <button v-if="scheduleActions(s, caps.admin).history" class="ui-btn ui-btn-outline w4-link-btn" type="button" :aria-pressed="selected === s.id" @click="nav({ schedule: selected === s.id ? null : s.id })">Histórico</button>
+              <button v-if="scheduleActions(s, caps.admin).edit" class="ui-btn ui-btn-outline w4-link-btn" type="button" @click="openSchedule(s)">Editar</button>
               <button v-if="scheduleActions(s, caps.admin).run" class="ui-btn ui-btn-outline w4-link-btn" type="button" @click="ask('run', s)">{{ s.kind === 'policy_evaluation' ? 'Avaliar agora…' : 'Executar agora…' }}</button>
               <button v-if="scheduleActions(s, caps.admin).remove" class="ui-btn ui-btn-outline ui-btn-danger w4-link-btn" type="button" @click="ask('remove', s)">Remover…</button>
             </span>
@@ -192,7 +200,7 @@ function reopenWindow(id: string, notice: string) { windowDialog.value = null; c
       </section>
     </div>
 
-    <ScheduleDialog v-if="scheduleDialog" :organization-id="organizationId" :pickers="pickers" @close="scheduleDialog = false" />
+    <ScheduleDialog v-if="scheduleDialog" :organization-id="organizationId" :pickers="pickers" :schedule="scheduleDialog.schedule" @close="scheduleDialog = null" @stale="reopenSchedule" />
     <ChangeWindowDialog v-if="windowDialog" :organization-id="organizationId" :window="windowDialog.window" :notice="windowDialog.notice" @close="windowDialog = null" @stale="(m) => windowDialog?.window && reopenWindow(windowDialog.window.id, m)" />
 
     <OperationConfirm v-if="confirming" :title="{ resume: 'Retomar a agenda', run: confirming.schedule.kind === 'policy_evaluation' ? 'Avaliar agora' : 'Executar agora', remove: 'Remover a agenda', cancel: 'Cancelar a execução' }[confirming.kind]" :subtitle="confirming.schedule.name"
