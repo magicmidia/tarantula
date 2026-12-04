@@ -16,6 +16,7 @@ use crate::{
 
 pub async fn run(database: PgPool) -> Result<(), Box<dyn std::error::Error>> {
     let key = load_encryption_key()?;
+    crate::credentials::verify_totp_key(&database, &key).await?;
     // Fail before any prompt when the signed list is not usable.
     let blocklist = SignedPasswordBlocklist::from_env()
         .map_err(|_| "A lista assinada de senhas bloqueadas nao esta configurada ou e invalida.")?;

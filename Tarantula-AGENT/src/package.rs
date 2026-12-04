@@ -46,7 +46,8 @@ use ring::{
 use sqlx::Row;
 use tarantula_contracts::{
     agent_session::{
-        CredentialReference, ExpirationPolicy, OperationPackage, OperationPackageBody, PackageAck,
+        CredentialReference, ExpirationPolicy, OperationPackage, OperationPackageBody,
+        OrganizationState, PackageAck,
     },
     operation_package::{
         AGENT_ID_LEN, KEY_ID_LEN, MAX_ASSETS, MAX_BODY_BYTES, MAX_CREDENTIAL_REFERENCES,
@@ -157,6 +158,9 @@ pub enum Suspension {
     CredentialExpired,
     /// O pacote gravado nao confere com o selo local: falha fechada.
     PackageUnreadable,
+    /// O SERVER suspendeu a organizacao (`organization_state` assinado no pacote, DEC-070/071): nenhuma escrita
+    /// (nem `offline_ok`) e nenhuma coleta nova. Distinto de `OrganizationSuspended`, que e a politica DEC-026.
+    OrganizationSuspendedByServer,
 }
 
 impl Suspension {
@@ -168,6 +172,7 @@ impl Suspension {
             Self::NotAssigned => "asset_not_assigned",
             Self::CredentialExpired => "asset_credentials_expired",
             Self::PackageUnreadable => "package_unreadable",
+            Self::OrganizationSuspendedByServer => "organization_suspended",
         }
     }
 }
@@ -219,6 +224,8 @@ pub struct VerifiedPackage {
     earliest_item_expiry: Option<i64>,
     schedules_rejected: usize,
     host_keys_dropped: bool,
+    /// `organization_state` do corpo assinado: qualquer valor que nao seja ATIVO (0) e suspensa (falha fechada).
+    organization_suspended: bool,
 }
 
 impl fmt::Debug for VerifiedPackage {
@@ -341,6 +348,7 @@ impl PackageVerifier {
             earliest_item_expiry: sections.earliest_item_expiry,
             schedules_rejected: sections.schedules_rejected,
             host_keys_dropped: sections.host_keys_dropped,
+            organization_suspended: body.organization_state != OrganizationState::Active as i32,
         })
     }
 }
@@ -571,12 +579,14 @@ fn parse_policy(value: &str) -> Option<ExpirationScope> {
 
 /// A AAD do selo da linha: organizacao, revisao, validade, politica, primeiro vencimento e o
 /// SHA-256 do corpo e da assinatura.
+#[allow(clippy::too_many_arguments)]
 fn package_aad(
     organization: &str,
     revision: i64,
     valid_until: i64,
     policy: &str,
     earliest: Option<i64>,
+    organization_suspended: bool,
     body_sha256: &[u8],
     signature_sha256: &[u8],
 ) -> Vec<u8> {
@@ -589,6 +599,11 @@ fn package_aad(
     aad.extend_from_slice(&revision.to_be_bytes());
     aad.extend_from_slice(&valid_until.to_be_bytes());
     aad.extend_from_slice(&earliest.unwrap_or(-1).to_be_bytes());
+    // So quando suspensa: o selo de uma linha ativa e o de sempre, e editar a coluna para um lado ou para o outro
+    // quebra o selo (a linha vira `PackageUnreadable`, falha fechada).
+    if organization_suspended {
+        aad.extend_from_slice(b"\0organization-suspended");
+    }
     aad.extend_from_slice(body_sha256);
     aad.extend_from_slice(signature_sha256);
     aad
@@ -610,6 +625,7 @@ pub async fn install(
         package.valid_until,
         policy_text(package.policy),
         package.earliest_item_expiry,
+        package.organization_suspended,
         body_sha256.as_ref(),
         signature_sha256.as_ref(),
     ))?;
@@ -725,7 +741,7 @@ pub async fn install(
     }
 
     let stored = sqlx::query(
-        "INSERT INTO operation_package (singleton, revision, valid_until_unix, expiration_policy, earliest_item_expiry_unix, body, body_sha256, signature, sealed) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) ON CONFLICT (singleton) DO UPDATE SET revision = ?1, valid_until_unix = ?2, expiration_policy = ?3, earliest_item_expiry_unix = ?4, body = ?5, body_sha256 = ?6, signature = ?7, sealed = ?8 WHERE operation_package.revision < ?1",
+        "INSERT INTO operation_package (singleton, revision, valid_until_unix, expiration_policy, earliest_item_expiry_unix, body, body_sha256, signature, sealed, organization_suspended) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) ON CONFLICT (singleton) DO UPDATE SET revision = ?1, valid_until_unix = ?2, expiration_policy = ?3, earliest_item_expiry_unix = ?4, body = ?5, body_sha256 = ?6, signature = ?7, sealed = ?8, organization_suspended = ?9 WHERE operation_package.revision < ?1",
     )
     .bind(revision)
     .bind(package.valid_until)
@@ -735,6 +751,7 @@ pub async fn install(
     .bind(body_sha256.as_ref())
     .bind(&package.signature)
     .bind(sealed)
+    .bind(package.organization_suspended)
     .execute(&mut *transaction)
     .await?;
     // O piso so sobe: nenhuma linha afetada e uma revisao que nao avancou (outra instalacao ganhou).
@@ -807,6 +824,8 @@ pub struct PackageSummary {
     pub valid_until_unix: i64,
     pub expiration: ExpirationScope,
     pub earliest_item_expiry_unix: Option<i64>,
+    /// O SERVER suspendeu a organizacao (selado junto com o resto).
+    pub organization_suspended: bool,
 }
 
 /// O resumo gravado, com o selo conferido; `Ok(None)` se nenhum pacote foi instalado.
@@ -814,7 +833,7 @@ async fn read_summary(
     store: &OrganizationStore,
 ) -> Result<Option<(PackageSummary, Vec<u8>)>, Suspension> {
     let row = sqlx::query(
-        "SELECT revision, valid_until_unix, expiration_policy, earliest_item_expiry_unix, body_sha256, signature, sealed FROM operation_package WHERE singleton = 1",
+        "SELECT revision, valid_until_unix, expiration_policy, earliest_item_expiry_unix, body_sha256, signature, sealed, organization_suspended FROM operation_package WHERE singleton = 1",
     )
     .fetch_optional(store.pool())
     .await
@@ -832,6 +851,7 @@ async fn read_summary(
     let body_sha256: Vec<u8> = row.try_get("body_sha256").map_err(unreadable)?;
     let signature: Vec<u8> = row.try_get("signature").map_err(unreadable)?;
     let sealed: Vec<u8> = row.try_get("sealed").map_err(unreadable)?;
+    let organization_suspended: bool = row.try_get("organization_suspended").map_err(unreadable)?;
     let expiration = parse_policy(&policy).ok_or(Suspension::PackageUnreadable)?;
     if !store.verify_seal(
         &package_aad(
@@ -840,6 +860,7 @@ async fn read_summary(
             valid_until,
             &policy,
             earliest,
+            organization_suspended,
             &body_sha256,
             digest(&SHA256, &signature).as_ref(),
         ),
@@ -853,6 +874,7 @@ async fn read_summary(
             valid_until_unix: valid_until,
             expiration,
             earliest_item_expiry_unix: earliest,
+            organization_suspended,
         },
         body_sha256,
     )))
@@ -860,6 +882,10 @@ async fn read_summary(
 
 /// A decisao de DEC-026/036 sobre o pacote inteiro, para o tempo comprovado `time`.
 fn evaluate(summary: &PackageSummary, time: Option<TrustedTime>) -> Result<(), Suspension> {
+    // Antes do tempo: a suspensao feita pelo SERVER vale mesmo com o tempo nao comprovado (nao e adiamento).
+    if summary.organization_suspended {
+        return Err(Suspension::OrganizationSuspendedByServer);
+    }
     match judge(summary.valid_until_unix, time) {
         Validity::Valid => {}
         Validity::Expired => return Err(Suspension::PackageExpired),

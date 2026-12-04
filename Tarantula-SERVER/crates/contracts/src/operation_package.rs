@@ -159,6 +159,7 @@ mod ceiling_tests {
             valid_until_unix_seconds: 1_803_888_000,
             expiration_policy: 2,
             telnet_organization_enabled: true,
+            organization_state: 1,
             assets: (0..MAX_ASSETS)
                 .map(|_| AssetAssignment {
                     asset_id: id.to_owned(),

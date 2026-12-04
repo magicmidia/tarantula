@@ -17,7 +17,7 @@ use std::env;
 use sqlx::{PgPool, migrate::Migrator, postgres::PgPoolOptions};
 use tarantula_server::{
     credential_profiles::CredentialVault,
-    credentials::{decrypt_totp_secret, encrypt_totp_secret},
+    credentials::{decrypt_totp_secret, encrypt_totp_secret, verify_totp_key},
     key_rotation::{Key, RotationError, rotate_database},
     pki::{
         PkiAuthority,
@@ -45,6 +45,7 @@ struct Scene {
     admin: PgPool,
     owner: PgPool,
     runtime_url: String,
+    recovery_url: Option<String>,
     name: String,
 }
 
@@ -78,6 +79,8 @@ impl Scene {
             admin,
             owner,
             runtime_url: with_database(&runtime_url, &name),
+            recovery_url: env_url("TARANTULA_TEST_RECOVERY_DATABASE_URL")
+                .map(|url| with_database(&url, &name)),
             name,
         })
     }
@@ -453,6 +456,85 @@ async fn a_runtime_session_in_the_database_refuses_the_rotation_until_the_server
     rotate_database(&scene.owner, Key::Totp, &OLD, &NEW, false)
         .await
         .expect("rotation with the SERVER stopped");
+}
+
+#[tokio::test]
+async fn after_a_totp_rotation_the_old_key_is_refused_by_every_command_that_checks_it_and_the_new_one_is_accepted()
+ {
+    let Some(scene) = Scene::open().await else {
+        return;
+    };
+    scene.totp_users(2).await;
+    // The first command that touches TOTP registers the key (as `serve` does at its first start); a different key is refused.
+    verify_totp_key(&scene.owner, &OLD)
+        .await
+        .expect("first start registers the key");
+    verify_totp_key(&scene.owner, &OLD)
+        .await
+        .expect("same key again");
+    assert!(
+        verify_totp_key(&scene.owner, &NEW).await.is_err(),
+        "before the rotation the new key is not the installation's"
+    );
+    // The registered value is what proves the current key: a wrong one is refused before any row is read.
+    let before = scene.totp_rows().await;
+    let error = rotate_database(&scene.owner, Key::Totp, &[0x63; 32], &NEW, false)
+        .await
+        .expect_err("not the registered key");
+    assert_eq!(error, RotationError::WrongCurrentKey);
+    assert_eq!(scene.totp_rows().await, before);
+
+    rotate_database(&scene.owner, Key::Totp, &OLD, &NEW, false)
+        .await
+        .expect("rotation");
+    // A restart (or a console) with the OLD key is refused; with the new one it runs.
+    let refused = verify_totp_key(&scene.owner, &OLD)
+        .await
+        .expect_err("the old key is refused");
+    assert!(refused.contains("does not match"), "{refused}");
+    verify_totp_key(&scene.owner, &NEW)
+        .await
+        .expect("the new key is accepted");
+}
+
+#[tokio::test]
+async fn an_open_recovery_console_session_refuses_the_rotation() {
+    let Some(scene) = Scene::open().await else {
+        return;
+    };
+    let Some(recovery_url) = scene.recovery_url.clone() else {
+        common::skip("the recovery login of the disposable PostgreSQL is not configured");
+        return;
+    };
+    scene.totp_users(1).await;
+    let recovery = PgPoolOptions::new()
+        .max_connections(1)
+        .after_connect(|connection, _| {
+            Box::pin(async move {
+                sqlx::query("SET ROLE tarantula_recovery")
+                    .execute(connection)
+                    .await
+                    .map(|_| ())
+            })
+        })
+        .connect(&recovery_url)
+        .await
+        .expect("recovery pool");
+    sqlx::query("SELECT 1")
+        .execute(&recovery)
+        .await
+        .expect("console session");
+    let before = scene.totp_rows().await;
+    let error = rotate_database(&scene.owner, Key::Totp, &OLD, &NEW, false)
+        .await
+        .expect_err("a console is open");
+    assert_eq!(error, RotationError::ServerRunning);
+    assert_eq!(scene.totp_rows().await, before);
+    recovery.close().await;
+    // Control: the same rotation once the console is closed.
+    rotate_database(&scene.owner, Key::Totp, &OLD, &NEW, false)
+        .await
+        .expect("rotation with the console closed");
 }
 
 fn hex(bytes: &[u8]) -> String {

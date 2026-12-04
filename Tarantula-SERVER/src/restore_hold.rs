@@ -122,6 +122,7 @@ pub async fn run_console() -> i32 {
         let database = crate::runtime_guard::connect_recovery(&url, 2)
             .await
             .map_err(|_| "não foi possível abrir o banco de recuperação")?;
+        crate::credentials::verify_totp_key(&database, &key).await?;
         reconcile(&mut StdTerminal, &database, &key)
             .await
             .map_err(|error| error.to_string())

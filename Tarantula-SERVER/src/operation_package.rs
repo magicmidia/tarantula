@@ -35,7 +35,8 @@ use sqlx::PgPool;
 use tarantula_contracts::{
     agent_session::{
         AssetAssignment, CredentialReference, DiscoveryScopeEntry, ExpirationPolicy, HostKeyEntry,
-        OperationPackage, OperationPackageBody, PackageAck, StatusScheduleAssignment,
+        OperationPackage, OperationPackageBody, OrganizationState, PackageAck,
+        StatusScheduleAssignment,
     },
     job_kind::terminal_supported,
     operation_package::{
@@ -232,6 +233,21 @@ impl OperationPackages {
         };
         let mut snapshot: Snapshot =
             serde_json::from_str(&snapshot).map_err(|_| PackageError::Unavailable)?;
+        // 04-T6/T7 (DEC-070/071): the state of the organization goes in the signed body. Not in the snapshot document
+        // (0140 is not redefined): its own routine, same authority. NULL: the authority refused after all.
+        let state: Option<String> =
+            sqlx::query_scalar("SELECT tarantula.operation_package_organization_state($1,$2,$3)")
+                .bind(agent.as_slice())
+                .bind(session_epoch)
+                .bind(organization_id)
+                .fetch_one(&mut *transaction)
+                .await
+                .map_err(unavailable)?;
+        snapshot.organization_suspended = match state.as_deref() {
+            Some("active") => false,
+            Some("suspended") => true,
+            _ => return Ok(None),
+        };
         let counts = snapshot.counts();
         // 05-T4: the approved management address of each assigned asset (the address of the INVENTORY, an IPv4
         // literal, only for an asset this AGENT serves): what the `asset` form of the port check is compared with.
@@ -330,6 +346,11 @@ impl OperationPackages {
                 serde_json::to_vec(&snapshot.terminal_read_credentials)
                     .map_err(|_| PackageError::Unavailable)?,
             );
+        }
+        // Only when suspended, so the hash of every package of an active organization is unchanged. Suspending (and
+        // reactivating) changes the hash: the next package is a NEW revision, which is the reissue (04-T6/T7).
+        if snapshot.organization_suspended {
+            hashed.extend_from_slice(b" organization-suspended ");
         }
         hashed.extend_from_slice(&self.key_id);
         let content_sha256 = digest(&SHA256, &hashed);
@@ -605,6 +626,9 @@ struct Snapshot {
     /// 05-T8: filled by `terminal_package_credentials`, not by the snapshot document.
     #[serde(skip)]
     terminal_read_credentials: Vec<SnapshotCredential>,
+    /// 04-T6/T7: filled by `operation_package_organization_state`, not by the snapshot document.
+    #[serde(skip)]
+    organization_suspended: bool,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -837,6 +861,11 @@ impl Snapshot {
             // what is left of the bytes: they never take the room of the collection.
             discovery_scopes: self.discovery_scopes,
             terminal_read_credentials: Vec::new(),
+            organization_state: if self.organization_suspended {
+                OrganizationState::Suspended
+            } else {
+                OrganizationState::Active
+            } as i32,
         };
         // `check_ond05_sections` is the AGENT's own check too, and the contract is "a section that fails it refuses
         // the whole package: nothing is cut in silence". A scope that fails it cannot exist (the database holds the
@@ -978,6 +1007,7 @@ mod tests {
             credentials: Vec::new(),
             discovery_scopes: Vec::new(),
             terminal_read_credentials: Vec::new(),
+            organization_suspended: false,
         }
     }
 
@@ -1070,6 +1100,7 @@ mod tests {
                 .collect(),
             discovery_scopes: Vec::new(),
             terminal_read_credentials: Vec::new(),
+            organization_suspended: false,
         }
     }
 

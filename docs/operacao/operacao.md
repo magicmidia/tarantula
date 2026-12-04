@@ -123,7 +123,7 @@ Regras: **segredo nunca vai em argumento de linha de comando** nem em variável 
 | `TARANTULA_SMTP_TLS` | SERVER | `Tarantula-SERVER/src/notifications.rs` | SMTP: `starttls` (padrão) ou `implicit`; não existe modo sem TLS. |
 | `TARANTULA_SMTP_USERNAME` | SERVER | `Tarantula-SERVER/src/notifications.rs` | SMTP: usuário (com `TARANTULA_SMTP_PASSWORD`). |
 | `TARANTULA_TOKEN_FILE` | CLI | `Tarantula-SERVER/crates/cli/src/app.rs` | CLI: caminho (não o segredo) de um arquivo com o token; Unix recusa modo com bits de grupo/outros. Não existe variável com o token, a senha nem o TOTP. |
-| `TARANTULA_TOTP_KEY` | SERVER, pacote/imagem | `Tarantula-SERVER/src/bootstrap.rs`<br>`Tarantula-SERVER/src/key_rotation.rs`<br>(+5) | Chave que cifra os segredos TOTP (64 hex). Obrigatória; as chaves da instalação precisam ser diferentes entre si. |
+| `TARANTULA_TOTP_KEY` | SERVER, pacote/imagem | `Tarantula-SERVER/src/bootstrap.rs`<br>`Tarantula-SERVER/src/credentials.rs`<br>(+6) | Chave que cifra os segredos TOTP (64 hex). Obrigatória; as chaves da instalação precisam ser diferentes entre si. |
 | `TARANTULA_TOTP_KEY_FILE` | pacote/imagem | `packaging/deb/server/server.env`<br>`packaging/oci/compose/compose.yaml`<br>(+2) | Arquivo com a chave TOTP (entrypoint). |
 | `TARANTULA_TRUSTED_PROXIES` | pacote/imagem | `packaging/oci/compose/compose.yaml`<br>`packaging/oci/compose/env.example` | Exemplo OCI: IP/CIDR do proxy TLS repassado à WEB como `TRUSTED_PROXIES`. Sem ele o limite de login por IP vira global e não há HSTS. |
 <!-- gerado:variaveis:fim -->

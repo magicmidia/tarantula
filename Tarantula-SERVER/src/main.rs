@@ -164,6 +164,8 @@ async fn serve() -> Result<(), Box<dyn Error>> {
         None
     };
     let totp_key = tarantula_server::bootstrap::load_encryption_key()?;
+    // A key that is not the one the installation registered (e.g. the old one after `keys rotate --key totp`) stops the start.
+    tarantula_server::credentials::verify_totp_key(&database, &totp_key).await?;
     let bind: SocketAddr = env::var("TARANTULA_SERVER_BIND")
         .unwrap_or_else(|_| "127.0.0.1:8080".to_owned())
         .parse()?;
@@ -955,11 +957,10 @@ async fn bootstrap() -> Result<(), Box<dyn Error>> {
 
 async fn recover_account() -> Result<(), Box<dyn Error>> {
     require_terminal()?;
-    tarantula_server::recovery::run(
-        runtime_database().await?,
-        tarantula_server::bootstrap::load_encryption_key()?,
-    )
-    .await
+    let database = runtime_database().await?;
+    let key = tarantula_server::bootstrap::load_encryption_key()?;
+    tarantula_server::credentials::verify_totp_key(&database, &key).await?;
+    tarantula_server::recovery::run(database, key).await
 }
 
 async fn recover_with_material() -> Result<(), Box<dyn Error>> {
@@ -968,10 +969,12 @@ async fn recover_with_material() -> Result<(), Box<dyn Error>> {
     // unusable (missing or invalid configuration) is told then.
     let blocklist = tarantula_server::blocked_passwords::SignedPasswordBlocklist::from_env();
     let database = recovery_database().await?;
+    let key = tarantula_server::bootstrap::load_encryption_key()?;
+    tarantula_server::credentials::verify_totp_key(&database, &key).await?;
     tarantula_server::console::recover_with_material(
         &mut tarantula_server::console::StdTerminal,
         &database,
-        &tarantula_server::bootstrap::load_encryption_key()?,
+        &key,
         blocklist.as_ref(),
     )
     .await
@@ -980,10 +983,12 @@ async fn recover_with_material() -> Result<(), Box<dyn Error>> {
 async fn rotate_recovery_material() -> Result<(), Box<dyn Error>> {
     require_terminal()?;
     let database = recovery_database().await?;
+    let key = tarantula_server::bootstrap::load_encryption_key()?;
+    tarantula_server::credentials::verify_totp_key(&database, &key).await?;
     tarantula_server::console::rotate_recovery_material(
         &mut tarantula_server::console::StdTerminal,
         &database,
-        &tarantula_server::bootstrap::load_encryption_key()?,
+        &key,
     )
     .await
 }

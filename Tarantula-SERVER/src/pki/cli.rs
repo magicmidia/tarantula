@@ -243,7 +243,13 @@ pub fn rotate_intermediate_key(dir: &Path, old: &[u8; 32], new: &[u8; 32]) -> Re
         let _ = std::fs::remove_file(&staged);
         return Err(error);
     }
-    std::fs::rename(&staged, dir.join(INTERMEDIATE_KEY_FILE)).map_err(|_| PkiError::File)
+    std::fs::rename(&staged, dir.join(INTERMEDIATE_KEY_FILE)).map_err(|_| PkiError::File)?;
+    // Unix: a renomeacao so e durável depois do fsync do diretório (no Windows o diretório não se abre assim).
+    #[cfg(unix)]
+    if let Ok(handle) = std::fs::File::open(dir) {
+        let _ = handle.sync_all();
+    }
+    Ok(())
 }
 
 pub struct Status {

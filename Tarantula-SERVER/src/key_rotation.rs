@@ -22,7 +22,9 @@ use zeroize::Zeroizing;
 use crate::{
     bootstrap::parse_key,
     credential_profiles::CredentialVault,
-    credentials::{decrypt_totp_secret, encrypt_totp_secret},
+    credentials::{
+        decrypt_totp_secret, encrypt_totp_secret, totp_key_check_matches, totp_key_check_value,
+    },
     doctor::{EXIT_FAIL, EXIT_INTERNAL, EXIT_OK, EXIT_USAGE, EXIT_WARN},
 };
 
@@ -100,7 +102,7 @@ impl RotationError {
                 "ha sessao de login do runtime no banco: pare o SERVER (e qualquer outro processo da aplicacao) e repita; nada foi alterado"
             }
             Self::WrongCurrentKey => {
-                "a chave atual (TARANTULA_CREDENTIAL_KEY) nao e a que esta instalacao registrou; nada foi alterado"
+                "a chave atual (TARANTULA_<NOME>_KEY) nao e a que esta instalacao registrou; nada foi alterado"
             }
             Self::RowNotOpenable => {
                 "um registro nao abre com a chave atual (a variavel esta errada ou o dado esta danificado); nada foi alterado"
@@ -315,14 +317,19 @@ pub async fn run(args: &[String]) -> i32 {
     }
 }
 
-/// O SERVER esta parado? Nenhuma sessao de login do runtime (que nao seja superusuario) no banco.
-async fn assert_server_stopped(pool: &PgPool) -> Result<(), RotationError> {
+/// O SERVER esta parado? Nenhuma sessao de login do runtime (o SERVER, `bootstrap`, `recover-account`) nem do console de
+/// recuperacao (`recover-with-material`, `rotate-recovery-material`, `backup reconcile`) que nao seja superusuario no banco.
+/// Para o banco, roda DENTRO da transacao, depois dos `LOCK TABLE`: o que abrir sessao depois disso espera o travamento.
+async fn assert_server_stopped<'e>(
+    executor: impl sqlx::PgExecutor<'e>,
+) -> Result<(), RotationError> {
     let sessions: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM pg_stat_activity a JOIN pg_roles r ON r.rolname = a.usename \
          WHERE a.datname = current_database() AND a.pid <> pg_backend_pid() AND NOT r.rolsuper \
-           AND pg_has_role(a.usename, 'tarantula_runtime', 'MEMBER')",
+           AND (pg_has_role(a.usename, 'tarantula_runtime', 'MEMBER') \
+                OR pg_has_role(a.usename, 'tarantula_recovery', 'MEMBER'))",
     )
-    .fetch_one(pool)
+    .fetch_one(executor)
     .await?;
     if sessions == 0 {
         Ok(())
@@ -355,12 +362,21 @@ pub async fn rotate_database(
     new: &[u8; 32],
     dry_run: bool,
 ) -> Result<(Report, bool), RotationError> {
-    assert_server_stopped(pool).await?;
     let mut transaction = pool.begin().await?;
     sqlx::query("SELECT set_config('tarantula.global_administrator', 'true', true)")
         .execute(&mut *transaction)
         .await?;
     sqlx::query(LOCK_TIMEOUT).execute(&mut *transaction).await?;
+    // Travas primeiro, conferencia de sessoes depois: quem escreve nestas tabelas espera, e quem ja escrevia foi contado.
+    let lock = match key {
+        Key::Totp => "LOCK TABLE tarantula.users IN SHARE ROW EXCLUSIVE MODE",
+        Key::Credential => {
+            "LOCK TABLE tarantula.credential_secrets, tarantula.credential_profiles IN SHARE ROW EXCLUSIVE MODE"
+        }
+        _ => return Err(RotationError::Crypto),
+    };
+    sqlx::query(lock).execute(&mut *transaction).await?;
+    assert_server_stopped(&mut *transaction).await?;
     let rows = match key {
         Key::Totp => rotate_totp(&mut transaction, old, new, dry_run).await?,
         Key::Credential => rotate_credentials(&mut transaction, old, new, dry_run).await?,
@@ -391,9 +407,18 @@ async fn rotate_totp(
     new: &[u8; 32],
     dry_run: bool,
 ) -> Result<u64, RotationError> {
-    sqlx::query("LOCK TABLE tarantula.users IN SHARE ROW EXCLUSIVE MODE")
-        .execute(&mut **transaction)
-        .await?;
+    // O valor de verificacao registrado diz qual e a chave da instalacao; sem ele (instalacao que nunca subiu depois da 0650) so
+    // a abertura de todas as linhas abaixo prova a chave atual.
+    let registered: Option<Vec<u8>> =
+        sqlx::query_scalar("SELECT check_value FROM tarantula.totp_key_check")
+            .fetch_optional(&mut **transaction)
+            .await?;
+    if registered
+        .as_deref()
+        .is_some_and(|stored| !totp_key_check_matches(old, stored))
+    {
+        return Err(RotationError::WrongCurrentKey);
+    }
     let rows: Vec<(String, Vec<u8>)> = sqlx::query_as(
         "SELECT id, encrypted_totp_secret FROM tarantula.users ORDER BY id FOR UPDATE",
     )
@@ -416,6 +441,14 @@ async fn rotate_totp(
             .execute(&mut **transaction)
             .await?;
     }
+    // O valor de verificacao passa para a chave nova na mesma transacao: o `serve` e o console com a chave antiga serao recusados.
+    sqlx::query(
+        "INSERT INTO tarantula.totp_key_check (check_value) VALUES ($1) \
+         ON CONFLICT (singleton) DO UPDATE SET check_value = EXCLUDED.check_value",
+    )
+    .bind(totp_key_check_value(new))
+    .execute(&mut **transaction)
+    .await?;
     // Conferencia de TODAS as linhas, relendo o que o banco guardou: tem de abrir com a chave nova e dar o mesmo segredo.
     let stored: Vec<(String, Vec<u8>)> =
         sqlx::query_as("SELECT id, encrypted_totp_secret FROM tarantula.users ORDER BY id")
@@ -445,9 +478,6 @@ async fn rotate_credentials(
         CredentialVault::new(old).map_err(|_| RotationError::Crypto)?,
         CredentialVault::new(new).map_err(|_| RotationError::Crypto)?,
     );
-    sqlx::query("LOCK TABLE tarantula.credential_secrets, tarantula.credential_profiles IN SHARE ROW EXCLUSIVE MODE")
-        .execute(&mut **transaction)
-        .await?;
     let registered: Option<Vec<u8>> =
         sqlx::query_scalar("SELECT check_value FROM tarantula.credential_key_check")
             .fetch_optional(&mut **transaction)
