@@ -445,6 +445,13 @@ pub struct OperationPackageBody {
     pub discovery_scopes: ::prost::alloc::vec::Vec<DiscoveryScopeEntry>,
     #[prost(message, repeated, tag = "24")]
     pub terminal_read_credentials: ::prost::alloc::vec::Vec<CredentialReference>,
+    /// 04-T6/T7 (additive, no protocol bump: an AGENT that does not know it ignores it and keeps its old behavior, which
+    /// is the empty package of a suspended organization refusing for `scope`). DEC-070/071: a SUSPENDED
+    /// organization executes no write (offline_ok included; the write waits, it is not cancelled) and starts no new
+    /// collection; accepted work keeps its original validity and results are kept.
+    /// The signature covers it. Absent (0) means ACTIVE, so a package of an older SERVER keeps meaning what it meant.
+    #[prost(enumeration = "OrganizationState", tag = "25")]
+    pub organization_state: i32,
 }
 /// One schedule: the latest revision. `state` removed is a TOMBSTONE (the schedule is gone; its id is
 /// never reused). A paused or removed entry carries no assets.
@@ -1220,6 +1227,33 @@ impl ExpirationPolicy {
             "EXPIRATION_POLICY_UNSPECIFIED" => Some(Self::Unspecified),
             "EXPIRATION_POLICY_AFFECTED_OPERATIONS" => Some(Self::AffectedOperations),
             "EXPIRATION_POLICY_ORGANIZATION" => Some(Self::Organization),
+            _ => None,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum OrganizationState {
+    Active = 0,
+    /// Any other value is read by the AGENT as suspended (fail closed).
+    Suspended = 1,
+}
+impl OrganizationState {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Active => "ORGANIZATION_STATE_ACTIVE",
+            Self::Suspended => "ORGANIZATION_STATE_SUSPENDED",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "ORGANIZATION_STATE_ACTIVE" => Some(Self::Active),
+            "ORGANIZATION_STATE_SUSPENDED" => Some(Self::Suspended),
             _ => None,
         }
     }

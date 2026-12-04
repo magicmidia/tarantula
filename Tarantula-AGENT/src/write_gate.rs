@@ -213,6 +213,16 @@ pub fn decide(authorization: &Authorization, facts: &Facts<'_>) -> Decision {
         PackageState::Suspended(Suspension::TimeUnproven) => {
             return Decision::Defer("time_untrusted");
         }
+        // DEC-070/071/020: the SERVER suspended the organization (signed `organization_state`): nothing is written,
+        // `offline_ok` included, but the job is not ended: it WAITS and is decided again when an ACTIVE package arrives.
+        // The original validity keeps limiting it (a proven expiry is `expired`, as for a collection); the
+        // authorization is not consumed and gains no time.
+        PackageState::Suspended(Suspension::OrganizationSuspendedByServer) => {
+            return match judge(body.valid_until, facts.time) {
+                Validity::Expired => Decision::Refuse("expired"),
+                Validity::Valid | Validity::Unproven => Decision::Defer("organization_suspended"),
+            };
+        }
         PackageState::Suspended(Suspension::PackageExpired | Suspension::OrganizationSuspended) => {
             return Decision::Refuse("organization_expired");
         }

@@ -367,8 +367,9 @@ pub enum TimeProof {
 /// `storage_full` (03-T5c): o volume do AGENT está pausado pela guarda de disco (DEC-025); nada foi escrito nem aberto
 /// no equipamento. Substitui o adiamento `storage_paused` da 04-T6: o SERVER vê a mudança falhar, como a coleta.
 ///
-/// `organization_suspended` (04-T7, revisão M3): organização suspensa, a escrita falha fechada; o AGENT que hoje usa
-/// `organization_expired` para isso deve passar a usar este código (mapeamento do AGENT, ainda não feito).
+/// `organization_suspended` (04-T7, revisão M3): organização suspensa, a escrita não executa. O SERVER não entrega o
+/// job; o AGENT que já o tem **adia** com este motivo (DEC-070/071: não encerra, reavalia com o pacote ativo e a
+/// validade original limita, `expired`). O código fica na lista fechada por compatibilidade do relatório.
 ///
 /// `unreachable` (04-T7, pedido do Sênior da 04-T6): o equipamento não respondeu à leitura prévia (conexão recusada,
 /// tempo esgotado, sessão fechada) — nada foi escrito; é diferente de `precondition_failed`, em que o equipamento

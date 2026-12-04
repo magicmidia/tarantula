@@ -155,7 +155,7 @@ fn frozen_proto() -> String {
 /// The table of docs/arquitetura/ond05/05-T0-protocolo.md ("tabela final congelada"): what 05-T0 added to
 /// messages that already existed, `Message field number`. Changing a number here is changing the protocol.
 /// The last rows are not from 05-T0: 07-T20 (management_port) and FIM-B (`LogBatch.storage`, REQ-019) added them later,
-/// purely additive (an old reader ignores them), reviewed.
+/// purely additive (an old reader ignores them), reviewed. B4 added `OperationPackageBody.organization_state` (25) and its enum.
 const ADDED_TO_EXISTING: &str = "
 AgentFrame discovery_result 80
 AgentFrame terminal_open_result 90
@@ -176,6 +176,7 @@ ScheduleAssetRef management_port 3
 LogBatch storage 3
 AgentFrame host_key_report 100
 ServerFrame host_key_report_ack 60
+OperationPackageBody organization_state 25
 ";
 
 /// The messages and enums that did not exist before 05-T0, with every field: `Message field number`.
@@ -233,6 +234,8 @@ HostKeyObservation fingerprint 3
 HostKeyReportAck organization_id 1
 HostKeyReportAck stored 2
 HostKeyReportAck refused 3
+OrganizationState ORGANIZATION_STATE_ACTIVE 0
+OrganizationState ORGANIZATION_STATE_SUSPENDED 1
 TerminalMode TERMINAL_MODE_UNSPECIFIED 0
 TerminalMode TERMINAL_MODE_READ 1
 TerminalMode TERMINAL_MODE_WRITE 2
