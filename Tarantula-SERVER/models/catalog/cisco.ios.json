@@ -325,6 +325,40 @@
       "replacement": "${1}<redacted>"
     }
   },
+  "actions": {
+    "set_vlan": {
+      "transport": "ssh",
+      "params": {
+        "id": {
+          "type": "integer",
+          "min": 1,
+          "max": 4094
+        },
+        "name": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]+$",
+          "max_len": 32
+        }
+      },
+      "preconditions": [
+        {
+          "fact": "firmware",
+          "op": "present"
+        }
+      ],
+      "commands": [
+        "configure terminal",
+        "vlan {{id}}",
+        "name {{name}}",
+        "end"
+      ],
+      "error_patterns": [
+        "(?m)^% Invalid input",
+        "(?m)^% Incomplete command"
+      ],
+      "prompt": "[A-Za-z0-9_-]+(\\([^)]*\\))?# ?$"
+    }
+  },
   "capabilities": [
     "config.collect",
     "facts.collect",
