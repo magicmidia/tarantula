@@ -23,6 +23,9 @@ use std::{
     process::ExitCode,
 };
 
+#[cfg(windows)]
+mod winservice;
+
 use tarantula_agent::{
     config::Config,
     enroll::{self, TokenSource},
@@ -81,7 +84,13 @@ fn parse_enroll(arguments: &[OsString]) -> Option<(Command, PathBuf)> {
 
 fn main() -> ExitCode {
     let log = Logger::stderr();
-    let arguments: Vec<OsString> = std::env::args_os().skip(1).collect();
+    #[allow(unused_mut)] // so o servico do Windows altera os argumentos
+    let mut arguments: Vec<OsString> = std::env::args_os().skip(1).collect();
+    // OND-07: `service <verbo>` e `run --service` (SCM) so existem no Windows; no Linux o systemd faz o papel.
+    #[cfg(windows)]
+    if let Some(code) = winservice::dispatch(&mut arguments) {
+        return ExitCode::from(code);
+    }
     // 07-T7: the diagnostic package copes with an invalid configuration itself (it reports it), so it runs before
     // the configuration is loaded below.
     if arguments.first().is_some_and(|word| word == "diag") {
@@ -120,7 +129,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Command::Init => initialize(&config, &log),
-        Command::Run => run(config, log),
+        Command::Run => run(config, log, StopSource::Signals),
         Command::TimeResetAnchor => reset_anchor(config, log),
     }
 }
@@ -255,7 +264,15 @@ fn acquire_lock(config: &Config, log: &Logger) -> Result<InstanceLock, ExitCode>
     })
 }
 
-fn run(config: Config, log: Logger) -> ExitCode {
+/// De onde vem o pedido de parada: sinais do SO (primeiro plano e systemd) ou o SCM (servico do
+/// Windows). Os dois chegam ao mesmo `watch` que o supervisor ja observa: um unico caminho de saida.
+enum StopSource {
+    Signals,
+    #[cfg(windows)]
+    Service(std::sync::mpsc::Receiver<()>),
+}
+
+fn run(config: Config, log: Logger, stop: StopSource) -> ExitCode {
     // 04-T11: the service also ships its sanitized log (the other commands run and exit).
     let log = log.with_hub(tarantula_agent::log_shipper::LogHub::new());
     let _lock = match acquire_lock(&config, &log) {
@@ -278,16 +295,33 @@ fn run(config: Config, log: Logger) -> ExitCode {
     };
     let outcome = runtime.block_on(async {
         let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
-        let mut signals = StopSignals::register().map_err(|_| {
-            log.error("signal_handlers_unavailable", &[]);
-            ExitCode::from(1)
-        })?;
         let signal_log = log.clone();
-        tokio::spawn(async move {
-            let name = signals.recv().await;
-            signal_log.info("stop_signal_received", &[("signal", Field::Str(name))]);
-            let _ = stop_tx.send(true);
-        });
+        match stop {
+            StopSource::Signals => {
+                let mut signals = StopSignals::register().map_err(|_| {
+                    log.error("signal_handlers_unavailable", &[]);
+                    ExitCode::from(1)
+                })?;
+                tokio::spawn(async move {
+                    let name = signals.recv().await;
+                    signal_log.info("stop_signal_received", &[("signal", Field::Str(name))]);
+                    let _ = stop_tx.send(true);
+                });
+            }
+            #[cfg(windows)]
+            StopSource::Service(requests) => {
+                // Thread propria (nao `spawn_blocking`): o runtime nao espera por ela ao terminar.
+                std::thread::spawn(move || {
+                    if requests.recv().is_ok() {
+                        signal_log.info(
+                            "stop_signal_received",
+                            &[("signal", Field::Str("SCM_STOP"))],
+                        );
+                        let _ = stop_tx.send(true);
+                    }
+                });
+            }
+        }
         supervisor::run(config, master, stop_rx, log.clone())
             .await
             .map_err(|error| fail(&log, &error))
