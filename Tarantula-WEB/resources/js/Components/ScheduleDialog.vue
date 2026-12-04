@@ -4,20 +4,18 @@ import { computed, useId } from 'vue';
 import FieldError from './FieldError.vue';
 import ModalDialog from './ModalDialog.vue';
 import { forgetIdempotencyKey, idempotencyKey } from '../lib/idempotency';
-import { AUTH_DAYS, type Pickers } from '../lib/schedules';
+import { AUTH_DAYS, scheduleDraft, type Pickers, type Schedule } from '../lib/schedules';
 
 // Nova agenda. Criar uma agenda é o ATO de autorização do administrador: a validade é explícita e o SERVER exige a permissão de coleta do próprio
 // administrador (dada por outro) cobrindo todos os dispositivos do alvo. Agenda de escrita não existe aqui; a de avaliação de política roda no SERVER
 // sem tocar em equipamento. A cadência é cron em fuso IANA ou intervalo fixo.
-const props = defineProps<{ organizationId: string; pickers: Pickers | undefined }>();
-const emit = defineEmits<{ close: [] }>();
+const props = defineProps<{ organizationId: string; pickers: Pickers | undefined; schedule?: Schedule | null }>();
+const emit = defineEmits<{ close: []; stale: [message: string] }>();
 
 const id = useId();
 const zone = (() => { try { return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'; } catch { return 'UTC'; } })();
-const form = useForm({
-  name: '', kind: 'config', model_sha256: '', policy_id: '', target_kind: 'asset', asset_id: '', site_id: '', tag: '', model: '',
-  cadence_type: 'cron', expression: '0 2 * * *', time_zone: zone, seconds: 3600, valid_days: 30, schedule: '',
-});
+const editing = computed(() => Boolean(props.schedule));
+const form = useForm(scheduleDraft(props.schedule ?? null, zone));
 const errors = computed(() => form.errors as Record<string, string>);
 const collects = computed(() => form.kind !== 'policy_evaluation');
 const loading = computed(() => props.pickers === undefined);
@@ -25,16 +23,22 @@ const loading = computed(() => props.pickers === undefined);
 async function submit() {
   form.clearErrors();
   const content = { ...form.data(), name: form.name.trim() };
-  const key = await idempotencyKey('schedule:new', content);
-  form.transform(() => ({ ...content, idempotency_key: key })).post(`/organizations/${encodeURIComponent(props.organizationId)}/schedules`, {
-    preserveScroll: true, onSuccess: () => { forgetIdempotencyKey('schedule:new'); emit('close'); },
-  });
+  const scope = props.schedule ? `schedule:${props.schedule.id}` : 'schedule:new';
+  const key = await idempotencyKey(scope, content);
+  const base = `/organizations/${encodeURIComponent(props.organizationId)}/schedules`;
+  const send = form.transform(() => ({ ...content, idempotency_key: key }));
+  const request = {
+    preserveScroll: true, onSuccess: () => { forgetIdempotencyKey(scope); emit('close'); },
+    // Revisão antiga: a lista já foi relida; a tela reabre o diálogo com a definição atual (nunca sobrescreve a mudança de outra pessoa).
+    onError: (problems: Record<string, string>) => { if (problems.schedule && /mudou desde a leitura/.test(problems.schedule)) emit('stale', problems.schedule); },
+  };
+  if (props.schedule) send.put(`${base}/${encodeURIComponent(props.schedule.id)}`, request); else send.post(base, request);
 }
 const label = (a: { hostname: string | null; display_name: string | null; id: string }) => a.display_name ?? a.hostname ?? a.id;
 </script>
 
 <template>
-  <ModalDialog title="Nova agenda" subtitle="Você autoriza a agenda ao criá-la, com validade explícita." @close="emit('close')">
+  <ModalDialog :title="editing ? 'Editar agenda' : 'Nova agenda'" :subtitle="editing ? schedule?.name : 'Você autoriza a agenda ao criá-la, com validade explícita.'" @close="emit('close')">
     <form autocomplete="off" @submit.prevent="submit">
       <div class="dlg-body">
         <div class="field wide">
@@ -44,9 +48,10 @@ const label = (a: { hostname: string | null; display_name: string | null; id: st
         </div>
         <div class="field wide">
           <label :for="`${id}-kind`">Tipo</label>
-          <span class="ui-select"><select :id="`${id}-kind`" v-model="form.kind" class="ui-input">
+          <span class="ui-select"><select :id="`${id}-kind`" v-model="form.kind" class="ui-input" :disabled="editing">
             <option value="config">Coleta de configuração</option><option value="facts">Coleta de fatos</option><option value="policy_evaluation">Avaliação de política (roda no SERVER)</option>
           </select></span>
+          <p v-if="editing" class="field-hint">O tipo não muda depois de criada. Editar grava uma nova revisão e uma NOVA autorização sua (validade abaixo); o SERVER exige de novo a sua permissão de coleta, dada por outro administrador.</p>
           <p class="field-hint">{{ collects ? 'Coletar opera equipamento: o SERVER exige a sua permissão de coleta, dada por outro administrador, cobrindo todos os dispositivos do alvo. Não existe agenda que escreve no equipamento.' : 'Reavalia as políticas com dados já guardados; não toca em equipamento nem pede permissão de coleta.' }}</p>
         </div>
         <p v-if="loading" class="field-hint wide" role="status">Carregando as escolhas…</p>
@@ -109,7 +114,7 @@ const label = (a: { hostname: string | null; display_name: string | null; id: st
       </div>
       <div class="dlg-foot"><span></span><div class="dlg-actions">
         <button class="ui-btn ui-btn-outline ui-btn-lg" type="button" @click="emit('close')">Cancelar</button>
-        <button class="ui-btn ui-btn-primary ui-btn-lg" type="submit" :disabled="form.processing || loading">{{ form.processing ? 'Criando…' : 'Criar agenda' }}</button>
+        <button class="ui-btn ui-btn-primary ui-btn-lg" type="submit" :disabled="form.processing || loading">{{ form.processing ? (editing ? 'Gravando…' : 'Criando…') : (editing ? 'Gravar agenda' : 'Criar agenda') }}</button>
       </div></div>
     </form>
   </ModalDialog>

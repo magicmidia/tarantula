@@ -66,7 +66,7 @@ export function scheduleActions(schedule: Pick<Schedule, 'kind' | 'state' | 'man
   const live = isAdmin && !readonly && !removed;
   return {
     pause: live && schedule.state === 'active', resume: live && schedule.state === 'paused', run: live && schedule.state === 'active',
-    remove: live && schedule.managed_by !== 'policy', history: !readonly && schedule.kind !== 'status', readonly,
+    edit: live && schedule.managed_by !== 'policy', remove: live && schedule.managed_by !== 'policy', history: !readonly && schedule.kind !== 'status', readonly,
   };
 }
 
@@ -79,6 +79,18 @@ export function windowDraft(window: ChangeWindow | null) {
   return {
     name: window?.name ?? '', enabled: window?.enabled ?? true, scope_kind: window?.scope.kind ?? 'all', scope_values: (window?.scope.values ?? []).join('\n'), cron: window?.cron ?? '0 2 * * *',
     time_zone: window?.time_zone ?? 'UTC', duration_minutes: window?.duration_minutes ?? 120, revision: window?.revision ?? 1,
+  };
+}
+
+/** Formulário do diálogo de agenda: vazio (nova) ou preenchido com a definição atual (editar = `replaceSchedule`; o tipo não muda). A validade é sempre uma NOVA autorização. */
+export function scheduleDraft(schedule: Schedule | null, zone: string) {
+  const target = schedule?.target ?? null;
+  const filter = target?.filter ?? {};
+  return {
+    name: schedule?.name ?? '', kind: schedule?.kind ?? 'config', model_sha256: schedule?.model_sha256 ?? '', policy_id: target?.policy_id ?? '',
+    target_kind: !target?.asset_id && Object.keys(filter).length > 0 ? 'filter' : 'asset', asset_id: target?.asset_id ?? '', site_id: filter.site_id ?? '', tag: filter.tag ?? '', model: filter.model ?? '',
+    cadence_type: schedule?.cadence?.type === 'interval' ? 'interval' : 'cron', expression: schedule?.cadence?.expression ?? '0 2 * * *', time_zone: schedule?.cadence?.time_zone ?? zone,
+    seconds: schedule?.cadence?.seconds ?? 3600, valid_days: 30, revision: schedule?.revision ?? 1, schedule: '',
   };
 }
 
