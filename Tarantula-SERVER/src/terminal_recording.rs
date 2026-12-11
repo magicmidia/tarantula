@@ -75,6 +75,12 @@ impl RecordingKey {
         Ok(Self(key))
     }
 
+    /// The master key of the recordings must not repeat any other key of the installation that is set (TOTP, credentials,
+    /// artifacts, PKI, package signing): one leaked key must not open two kinds of secret.
+    pub fn is_independent_of(&self, others: &[Option<[u8; 32]>]) -> bool {
+        others.iter().flatten().all(|other| other != &*self.0)
+    }
+
     /// `TARANTULA_RECORDING_KEY`: `Ok(None)` when absent (recording stays off); set and invalid is an error.
     pub fn from_env() -> Result<Option<Self>, RecordingError> {
         Self::from_setting(std::env::var("TARANTULA_RECORDING_KEY"))

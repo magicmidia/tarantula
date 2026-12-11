@@ -547,7 +547,7 @@ async fn the_settings_document_is_bounded_by_the_catalog_and_keeps_the_security_
         (Some(1), Some("\"1\""))
     );
     let settings = body["settings"].as_array().expect("settings");
-    assert_eq!(settings.len(), 22);
+    assert_eq!(settings.len(), 23);
     let find = |kind: &str| {
         settings
             .iter()

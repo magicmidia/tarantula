@@ -25,7 +25,7 @@ Metadados visíveis: `id`, `name` (único por organização sem caixa, entre os 
 (ETag, move a cada mudança, inclusive do segredo), `secret_revision` (move na troca do segredo e, desde a 0457/FIA4, na troca do usuário, que também é material entregue ao AGENT). Protocolos SNMPv3 (SHA/AES) e outros
 parâmetros não secretos de transporte viajam com o transporte em 03-T10, não aqui.
 
-**Requisito aberto (SNMPv3, decisão do Gerente; 03-T10):** o engine ID do agente SNMP é guardado **por ativo** no inventário/credencial (confiança no primeiro uso ou valor configurado) e uma mudança gera alerta. A descoberta de engine do USM (RFC 3414 §4) não é autenticada e a mesma credencial pode servir a vários ativos; sem a fixação por ativo o cliente só fixa o engine dentro da sessão (`SnmpClient::engine_id()`). Detalhes em `docs/desenvolvimento/agent-snmp.md`.
+**Engine ID SNMPv3 (decisão do Gerente; 03-T10; implementado em B7, ver [B7-snmp-engine-id.md](B7-snmp-engine-id.md)):** o engine ID do agente SNMP é guardado **por ativo** no inventário/credencial (confiança no primeiro uso ou valor configurado) e uma mudança gera alerta. A descoberta de engine do USM (RFC 3414 §4) não é autenticada e a mesma credencial pode servir a vários ativos; sem a fixação por ativo o cliente só fixa o engine dentro da sessão (`SnmpClient::engine_id()`). Detalhes em `docs/desenvolvimento/agent-snmp.md`.
 
 ### Segredo: invariantes
 
@@ -100,8 +100,8 @@ prioridade). Leituras só quando o administrador global age sem vínculo: `crede
 ### Pendências para 03-T10
 
 Entrega cifrada, cofre local/externo, combinação por organização, expiração em execução e a leitura do texto cifrado estão na seção
-seguinte (03-T10). Seguem abertos: rotação da `TARANTULA_CREDENTIAL_KEY` (hoje `scheme = 1` e um único segredo por perfil; trocar a
-chave exige recifrar em manutenção, não implementado) e preenchimento de `ssh_key` com validação real do formato da chave.
+seguinte (03-T10). Seguem abertos: rotação da `TARANTULA_CREDENTIAL_KEY` (B6: `tarantula-server keys rotate --key credential`, uma transação com o SERVER parado, recifra
+todos os segredos e o valor de verificação; ver [runbooks.md](../../operacao/runbooks.md#girar-uma-chave-de-aplicação); `scheme` segue 1) e preenchimento de `ssh_key` com validação real do formato da chave.
 
 ### Dívidas e observações da revisão do Sênior (03-T9)
 

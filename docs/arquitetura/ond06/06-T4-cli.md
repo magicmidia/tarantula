@@ -189,6 +189,8 @@ Gerado de `protocol/admin.openapi.yaml` em 11/11/2026 (script ad hoc do autor do
 | `listAssetHostKeys` | GET `/o/{o}/assets/{assetId}/host-keys` | `tarantula assets host-keys list` | `devices.hostkeys:list` | R |  |
 | `registerAssetHostKey` | POST `/o/{o}/assets/{assetId}/host-keys` | `tarantula assets host-keys register` | `devices.hostkeys:form` | R |  |
 | `decideAssetHostKey` | PATCH `/o/{o}/assets/{assetId}/host-keys/{hostKeyId}` | `tarantula assets host-keys decide` | `devices.hostkeys:confirm` | R |  |
+| `getAssetSnmpEngine` | GET `/o/{o}/assets/{assetId}/snmp-engine` | `tarantula assets snmp-engine get` | `devices.snmpengine:view` | R |  |
+| `decideAssetSnmpEngine` | PATCH `/o/{o}/assets/{assetId}/snmp-engine` | `tarantula assets snmp-engine decide` | `devices.snmpengine:confirm` | R |  |
 | `getAssetRestTrust` | GET `/o/{o}/assets/{assetId}/rest-trust` | `tarantula assets rest-trust get` | `devices.resttrust:view` | R |  |
 | `setAssetRestTrust` | PUT `/o/{o}/assets/{assetId}/rest-trust` | `tarantula assets rest-trust set` | `devices.resttrust:doc` | R |  |
 | `revokeAssetRestTrust` | DELETE `/o/{o}/assets/{assetId}/rest-trust` | `tarantula assets rest-trust revoke` | `devices.resttrust:confirm` | R |  |
@@ -395,7 +397,7 @@ Gerado de `protocol/admin.openapi.yaml` em 11/11/2026 (script ad hoc do autor do
 | `renewAutomationAuthorization` | PUT `/o/{o}/automation-authorizations/{authorizationId}` | `tarantula automation-authorizations renew` | `compliance.settings:form` | D |  |
 | `revokeAutomationAuthorization` | DELETE `/o/{o}/automation-authorizations/{authorizationId}` | `tarantula automation-authorizations revoke` | `compliance.settings:confirm` | D |  |
 
-Gerado por `tools/check_parity.py --tabela`: **289** operações, **288** com comando da CLI, **283** com tela da TUI, **7** isenções, **0** pendentes.
+Gerado por `tools/check_parity.py --tabela`: **291** operações, **290** com comando da CLI, **285** com tela da TUI, **7** isenções, **0** pendentes.
 <!-- parity:end -->
 
 Contagem (do mesmo script, 11/11/2026): **214** operações atuais com comando CLI (**214/214**); **211** com tela TUI e **3** isenções (`E-TUI-1`); 168 `R`, 46 `D`. Com a T2: **224** operações, **10** novas com comando e tela. O Gerente confere o total contra o lint do OpenAPI e a saída de `check_parity.py`, nunca contra este número.

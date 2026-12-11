@@ -251,6 +251,9 @@ pub static FORMS: &[(&str, &[F])] = &[
     ("decideAssetHostKey", &[
         F { name: "state", kind: K::Enum(&["approved", "revoked"]), required: true, nullable: false },
     ]),
+    ("decideAssetSnmpEngine", &[
+        F { name: "action", kind: K::Enum(&["accept", "clear"]), required: true, nullable: false },
+    ]),
     ("duplicatePolicy", &[
         F { name: "name", kind: K::Str, required: true, nullable: false },
     ]),

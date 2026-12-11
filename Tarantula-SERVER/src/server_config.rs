@@ -140,6 +140,10 @@ pub fn check() -> Vec<Rule> {
         },
     ));
     let credential = bootstrap::load_credential_key().ok().flatten();
+    let package = crate::credential_delivery::PackageSigner::seed_from_env()
+        .ok()
+        .flatten()
+        .map(|seed| *seed);
     rules.push(verdict(
         "package_signing_key",
         match crate::credential_delivery::PackageSigner::seed_from_env() {
@@ -162,7 +166,13 @@ pub fn check() -> Vec<Rule> {
         "recording_key",
         match crate::terminal_recording::RecordingKey::from_env() {
             Ok(None) => Ok("not_configured"),
-            Ok(Some(_)) => Ok("ok"),
+            Ok(Some(key)) => {
+                if key.is_independent_of(&[totp, credential, artifact, pki, package]) {
+                    Ok("ok")
+                } else {
+                    Err("not_independent")
+                }
+            }
             Err(_) => Err("bad_format"),
         },
     ));

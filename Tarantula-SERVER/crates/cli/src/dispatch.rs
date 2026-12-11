@@ -369,6 +369,16 @@ static OPS: &[(&str, Op)] = &[
                 .await?)
         })
     }),
+    ("getAssetSnmpEngine", |c, a| {
+        Box::pin(async move { ver(c.get_asset_snmp_engine(a.org()?, a.p(0)).await?) })
+    }),
+    ("decideAssetSnmpEngine", |c, a| {
+        Box::pin(async move {
+            val(c
+                .decide_asset_snmp_engine(a.org()?, a.p(0), a.rev()?, &a.body()?)
+                .await?)
+        })
+    }),
     ("getAssetRestTrust", |c, a| {
         Box::pin(async move { ver(c.get_asset_rest_trust(a.org()?, a.p(0)).await?) })
     }),

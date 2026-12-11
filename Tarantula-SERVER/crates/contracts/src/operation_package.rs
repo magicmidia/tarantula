@@ -166,6 +166,7 @@ mod ceiling_tests {
                     site_id: id.to_owned(),
                     telnet_asset_enabled: true,
                     management_address: "255.255.255.255".to_owned(),
+                    snmp_engine_id: vec![0xFF; 32],
                 })
                 .collect(),
             status_schedules: (0..MAX_STATUS_SCHEDULES)

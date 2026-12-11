@@ -1,6 +1,7 @@
 use argon2::{Algorithm, Argon2, Params, PasswordHash, PasswordHasher, PasswordVerifier, Version};
 use ring::{
     aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey},
+    hmac,
     rand::{SecureRandom, SystemRandom},
 };
 use totp_rs::Totp;
@@ -120,4 +121,66 @@ pub fn decrypt_totp_secret(
 pub fn verify_totp(totp: &Totp, code: &str, unix_seconds: u64, last_step: i64) -> Option<u64> {
     let step = totp.check(code, unix_seconds)?;
     (i64::try_from(step).ok()? > last_step).then_some(step)
+}
+
+const TOTP_KEY_CHECK_LABEL: &[u8] = b"tarantula/totp/key-check/v1";
+
+/// The check value of `TARANTULA_TOTP_KEY` (B6; table and routine in migration 0650): HMAC-SHA256 of a fixed label under
+/// the key. It says which key the installation was started with and reveals nothing of it.
+pub fn totp_key_check_value(key: &[u8; 32]) -> Vec<u8> {
+    hmac::sign(
+        &hmac::Key::new(hmac::HMAC_SHA256, key),
+        TOTP_KEY_CHECK_LABEL,
+    )
+    .as_ref()
+    .to_vec()
+}
+
+/// Constant-time comparison of a stored check value with the one of `key`.
+pub fn totp_key_check_matches(key: &[u8; 32], stored: &[u8]) -> bool {
+    hmac::verify(
+        &hmac::Key::new(hmac::HMAC_SHA256, key),
+        TOTP_KEY_CHECK_LABEL,
+        stored,
+    )
+    .is_ok()
+}
+
+/// Every command that seals or opens TOTP secrets calls this first: the first one registers the key, the following ones must
+/// present the same (the routine only inserts when the row is absent, so a wrong key never replaces the registered one).
+/// `Err` carries a fixed message, never the key or the stored value.
+pub async fn verify_totp_key(database: &sqlx::PgPool, key: &[u8; 32]) -> Result<(), &'static str> {
+    const UNAVAILABLE: &str =
+        "could not verify TARANTULA_TOTP_KEY against the database (is it migrated to 0650?)";
+    // The FIRST registration only counts if the key opens a TOTP secret that already exists: an installation that had accounts
+    // before this check must not register a wrong key at its first start. No accounts: it registers normally.
+    let (registered, probe): (Option<Vec<u8>>, Option<Vec<u8>>) = sqlx::query_as(
+        "SELECT registered_value, probe_secret FROM tarantula.totp_key_check_state()",
+    )
+    .fetch_one(database)
+    .await
+    .map_err(|_| UNAVAILABLE)?;
+    if let (None, Some(probe)) = (&registered, &probe)
+        && decrypt_totp_secret(key, probe).is_err()
+    {
+        return Err(
+            "TARANTULA_TOTP_KEY does not open the TOTP secrets that already exist in this database; refusing to register or to run (use the key the accounts were created with)",
+        );
+    }
+    let (_scheme, stored): (i16, Vec<u8>) = sqlx::query_as(
+        "SELECT stored_scheme, stored_value FROM tarantula.register_totp_key_check($1)",
+    )
+    .bind(totp_key_check_value(key))
+    .fetch_one(database)
+    .await
+    .map_err(
+        |_| "could not verify TARANTULA_TOTP_KEY against the database (is it migrated to 0650?)",
+    )?;
+    if totp_key_check_matches(key, &stored) {
+        Ok(())
+    } else {
+        Err(
+            "TARANTULA_TOTP_KEY does not match the key this installation registered; refusing to run (after `keys rotate --key totp` use the NEW key; secrets sealed with another key cannot be opened)",
+        )
+    }
 }

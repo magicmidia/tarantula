@@ -375,3 +375,157 @@ async fn the_legacy_version_needs_the_opt_in_and_the_client_has_no_way_to_write(
             > 0
     );
 }
+
+// ---------------------------------------------------------------- B7: engine ID SNMPv3 fixado por ativo
+
+mod pinned_engine {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    use collector_snmp_support::{ENGINE_ID, OTHER_ENGINE_ID, V3Config};
+    use tarantula_agent::{
+        collector::snmp::usm::{AuthProto, SecurityLevel, UsmCredentials},
+        snmp_engines::{pinned, report_batch},
+        spool::{OrganizationId, OrganizationStore},
+    };
+    use zeroize::Zeroizing;
+
+    use super::*;
+
+    const ASSET: &str = "asset-v3";
+
+    async fn store(dir: &std::path::Path) -> OrganizationStore {
+        OrganizationStore::open(
+            dir,
+            OrganizationId::new("org-a").unwrap(),
+            Zeroizing::new([9; 32]),
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn agent() -> FakeAgent {
+        let mut mib = Mib::new();
+        add_local_ports(&mut mib, 2);
+        FakeAgent::start(
+            Security::V3(V3Config {
+                user: "tester".into(),
+                proto: AuthProto::Sha256,
+                auth_pw: "senha-de-autenticacao".into(),
+                priv_pw: "senha-de-privacidade".into(),
+                level: SecurityLevel::AuthPriv,
+            }),
+            mib,
+        )
+        .await
+    }
+
+    async fn collect(
+        agent: &FakeAgent,
+        store: &OrganizationStore,
+        package_pin: Option<&[u8]>,
+    ) -> Result<neighbors::Read, &'static str> {
+        let profile = Profile::V3(
+            UsmCredentials::auth_priv(
+                "tester",
+                AuthProto::Sha256,
+                "senha-de-autenticacao",
+                "senha-de-privacidade",
+            )
+            .unwrap(),
+        );
+        neighbors::collect(
+            store,
+            package_pin,
+            ASSET,
+            agent.addr,
+            profile,
+            Policy::default(),
+            fast(),
+            &WalkLimits::default(),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn the_first_authenticated_engine_is_learned_then_required_and_a_different_one_is_refused_unauthenticated()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path()).await;
+        let agent = agent().await;
+        // First contact, nothing pinned: the collection runs and the confirmed engine is learned (and queued to report).
+        assert!(collect(&agent, &store, None).await.is_ok());
+        assert_eq!(
+            pinned(&store, None, ASSET).await.unwrap(),
+            Some(ENGINE_ID.to_vec())
+        );
+        assert_eq!(
+            report_batch(&store, 8).await.unwrap(),
+            vec![(ASSET.to_owned(), ENGINE_ID.to_vec(), true)],
+            "the learned engine goes as authenticated"
+        );
+        // The pinned engine (control): it still passes.
+        assert!(collect(&agent, &store, None).await.is_ok());
+        // The package pins ANOTHER engine (a replaced or impostor device): refused, closed, before an authenticated message.
+        agent.knobs.requests.store(0, SeqCst);
+        assert_eq!(
+            collect(&agent, &store, Some(&OTHER_ENGINE_ID)).await,
+            Err("snmp_engine_id_changed")
+        );
+        assert_eq!(
+            agent.knobs.requests.load(SeqCst),
+            1,
+            "only the unauthenticated discovery reached the device"
+        );
+        // The pinned engine did not move.
+        assert_eq!(
+            pinned(&store, None, ASSET).await.unwrap(),
+            Some(ENGINE_ID.to_vec())
+        );
+    }
+
+    #[tokio::test]
+    async fn the_package_pin_that_matches_passes_and_one_that_differs_records_the_presented_engine()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path()).await;
+        let agent = agent().await;
+        assert!(collect(&agent, &store, Some(&ENGINE_ID)).await.is_ok());
+        assert!(
+            report_batch(&store, 8).await.unwrap().is_empty(),
+            "a pin from the SERVER is not learned again"
+        );
+        assert_eq!(
+            collect(&agent, &store, Some(&OTHER_ENGINE_ID)).await,
+            Err("snmp_engine_id_changed")
+        );
+        assert_eq!(
+            report_batch(&store, 8).await.unwrap(),
+            vec![(ASSET.to_owned(), ENGINE_ID.to_vec(), false)],
+            "the engine the device presented is queued for the SERVER, NOT authenticated"
+        );
+    }
+
+    #[tokio::test]
+    async fn v2c_has_no_engine_cycle() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path()).await;
+        let agent = FakeAgent::start(Security::V2c(COMMUNITY.into()), Mib::new()).await;
+        let policy = Policy {
+            allow_v2c: true,
+            ..Policy::default()
+        };
+        let read = neighbors::collect(
+            &store,
+            Some(&OTHER_ENGINE_ID),
+            ASSET,
+            agent.addr,
+            Profile::v2c(COMMUNITY).unwrap(),
+            policy,
+            fast(),
+            &WalkLimits::default(),
+        )
+        .await;
+        assert!(read.is_ok(), "a v2c collection ignores an engine pin");
+        assert!(report_batch(&store, 8).await.unwrap().is_empty());
+    }
+}

@@ -156,6 +156,14 @@ pub static SCREENS: &[Screen] = &[
         "devices.detail",
     ),
     s(
+        "devices.snmpengine",
+        "Engine ID SNMPv3",
+        "",
+        "getAssetSnmpEngine",
+        Open::Row,
+        "devices.detail",
+    ),
+    s(
         "devices.resttrust",
         "Confiança REST",
         "",

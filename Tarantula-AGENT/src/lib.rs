@@ -25,6 +25,7 @@ pub mod renewal;
 pub mod runtime;
 pub mod schedule;
 pub mod session;
+pub mod snmp_engines;
 pub mod spool;
 pub mod status_probe;
 pub mod status_scheduler;

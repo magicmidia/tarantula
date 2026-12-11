@@ -197,6 +197,10 @@
       "cli": "assets host-keys decide",
       "tui": "devices.hostkeys:confirm"
     },
+    "decideAssetSnmpEngine": {
+      "cli": "assets snmp-engine decide",
+      "tui": "devices.snmpengine:confirm"
+    },
     "deleteCredential": {
       "cli": "credentials delete",
       "tui": "credentials.list:confirm"
@@ -312,6 +316,10 @@
     "getAssetRestTrust": {
       "cli": "assets rest-trust get",
       "tui": "devices.resttrust:view"
+    },
+    "getAssetSnmpEngine": {
+      "cli": "assets snmp-engine get",
+      "tui": "devices.snmpengine:view"
     },
     "getAssetTransportPolicy": {
       "cli": "assets transport-policy get",

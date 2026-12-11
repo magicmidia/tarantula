@@ -101,7 +101,7 @@ async fn the_catalog_knows_every_type_and_says_which_ones_have_no_source_yet() {
     .fetch_all(&w.env.db.migration)
     .await
     .expect("catalog");
-    assert_eq!(rows.len(), 22);
+    assert_eq!(rows.len(), 23);
     let starred: Vec<&str> = rows.iter().filter(|r| r.1).map(|r| r.0.as_str()).collect();
     assert_eq!(
         starred,
@@ -112,6 +112,7 @@ async fn the_catalog_knows_every_type_and_says_which_ones_have_no_source_yet() {
             "change_uncertain",
             "host_key_changed",
             "remediation_cycle_exhausted",
+            "snmp_engine_id_changed",
             "time_untrusted",
         ]
     );

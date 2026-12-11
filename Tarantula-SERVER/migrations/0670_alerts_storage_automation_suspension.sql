@@ -12,7 +12,7 @@
 --     suspended (the fact IS the suspension): `alert_raise_core` exempts it, and the sweeper reads suspended organizations
 --     for this source only (`alert_suspended_organizations`). Notifications of a suspended organization stay muted (0270).
 --
--- Routines are redefined from their LAST definition (LICOES 12a): `alert_catalog` from 0550, `alert_raise_core` from
+-- Routines are redefined from their LAST definition (LICOES 12a): `alert_catalog` from 0660, `alert_raise_core` from
 -- 0261 (one condition changed) and `alert_reconcile` from 0630 (three branches and the source list). Grants are kept by
 -- CREATE OR REPLACE.
 
@@ -42,6 +42,8 @@ LANGUAGE sql IMMUTABLE SET search_path = pg_catalog, tarantula AS $$
         ('change_uncertain', 'critical', 'auto', true, NULL, NULL, NULL, NULL, true, NULL),
         ('remediation_cycle_exhausted', 'critical', 'auto', true, NULL, NULL, NULL, NULL, false, 'awaiting_04_t5'),
         ('change_offline_unverified', 'medium', 'manual', true, NULL, NULL, NULL, NULL, false, 'awaiting_04_t7'),
+        -- B7: resolved by a person (accepting or clearing the pin is an administrator's decision, not a condition).
+        ('snmp_engine_id_changed', 'critical', 'manual', true, NULL, NULL, NULL, NULL, true, NULL),
         ('automation_skipped', 'medium', 'auto', false, NULL, NULL, NULL, NULL, true, NULL),
         ('change_organization_suspended', 'medium', 'auto', false, NULL, NULL, NULL, NULL, true, NULL)
     ) AS catalog (c_type, c_severity, c_resolution, c_required, c_unit, c_default, c_min, c_max, c_source, c_gap)

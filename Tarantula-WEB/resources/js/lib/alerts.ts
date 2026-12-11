@@ -34,7 +34,7 @@ export const STATES: Record<AlertState, { label: string; tone: Tone }> = {
 
 // Catálogo de tipos (04-T8). Código desconhecido aparece como veio: nunca some.
 export const TYPES: Record<string, string> = {
-  agent_offline: 'AGENT sem sessão', collection_failing: 'Coleta falhando', auth_failure: 'Falha de autenticação', host_key_changed: 'Chave de host mudou',
+  agent_offline: 'AGENT sem sessão', collection_failing: 'Coleta falhando', auth_failure: 'Falha de autenticação', host_key_changed: 'Chave de host mudou', snmp_engine_id_changed: 'Engine ID SNMPv3 mudou',
   credential_expiring: 'Credencial perto de vencer', agent_certificate_expiring: 'Certificado do AGENT perto de vencer', agent_disk_full: 'Disco do AGENT cheio',
   time_untrusted: 'Relógio não comprovado', critical_violation: 'Violação crítica de política', evaluation_error: 'Erro na avaliação de política',
   change_outside_window: 'Mudança fora da janela', git_export_failed: 'Exportação Git parada', retention_error: 'Erro na retenção', package_expiring: 'Pacote de operação perto de vencer',
