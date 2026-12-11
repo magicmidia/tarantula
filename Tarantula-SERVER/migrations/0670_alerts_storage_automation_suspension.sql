@@ -349,22 +349,27 @@ BEGIN
         opened := opened + step.r_opened; resolved := resolved + step.r_resolved;
 
     ELSIF p_source = 'automation' THEN
-        -- B8 (07-T18): a correction the engine did NOT apply. The latest decision of each (asset, policy, rule) is `skipped`
-        -- AND its episode of violation is still the current one. An `applied` decision after it (a renewal re-opens the
-        -- episode), a violation that went away or came back as a new episode, or an asset that is gone, closes the alert.
-        SELECT COALESCE(jsonb_agg(jsonb_build_object('kind', 'asset', 'id', x.asset_id,
-            'discr', x.policy_id || ':' || x.rule_id, 'detail', jsonb_build_object('code', x.code))
-            ORDER BY x.asset_id, x.policy_id, x.rule_id), '[]'::jsonb) INTO present
-        FROM (
-            SELECT DISTINCT ON (run.asset_id, run.policy_id, run.rule_id) run.*
-            FROM tarantula.automation_runs run
-            WHERE run.organization_id = p_org AND (p_asset IS NULL OR run.asset_id = p_asset)
-            ORDER BY run.asset_id, run.policy_id, run.rule_id, run.at DESC, run.id DESC
-        ) x
-        JOIN tarantula.compliance_results r ON r.organization_id = x.organization_id AND r.asset_id = x.asset_id
-            AND r.policy_id = x.policy_id AND r.rule_id = x.rule_id AND r.outcome = 'violation' AND r.since = x.violation_since
-        JOIN tarantula.assets a ON a.organization_id = x.organization_id AND a.id = x.asset_id AND a.deleted_at IS NULL
-        WHERE x.outcome = 'skipped';
+        -- B8 (07-T18): a correction the engine did NOT apply. It starts from the CURRENT violations (active policy, live asset
+        -- that is not decommissioned, as the `compliance` source reads them) and looks up the LATEST decision of that very
+        -- episode (`since`) by key, so it never reads the whole history. Present when that decision is `skipped`. An `applied`
+        -- decision after it (a renewal re-opens the episode), a violation that went away or came back as a new episode, or an
+        -- asset that is gone or decommissioned, closes the alert.
+        SELECT COALESCE(jsonb_agg(jsonb_build_object('kind', 'asset', 'id', r.asset_id,
+            'discr', r.policy_id || ':' || r.rule_id, 'detail', jsonb_build_object('code', d.code))
+            ORDER BY r.asset_id, r.policy_id, r.rule_id), '[]'::jsonb) INTO present
+        FROM tarantula.compliance_results r
+        JOIN tarantula.policy_state s ON s.organization_id = r.organization_id AND s.policy_id = r.policy_id
+            AND s.status = 'active'
+        JOIN tarantula.assets a ON a.organization_id = r.organization_id AND a.id = r.asset_id AND a.deleted_at IS NULL
+            AND a.status <> 'decommissioned'
+        CROSS JOIN LATERAL (
+            SELECT run.outcome, run.code FROM tarantula.automation_runs run
+            WHERE run.organization_id = r.organization_id AND run.asset_id = r.asset_id AND run.policy_id = r.policy_id
+                AND run.rule_id = r.rule_id AND run.violation_since = r.since
+            ORDER BY run.at DESC, run.id DESC LIMIT 1
+        ) d
+        WHERE r.organization_id = p_org AND r.outcome = 'violation' AND (p_asset IS NULL OR r.asset_id = p_asset)
+            AND d.outcome = 'skipped';
         SELECT * INTO step FROM tarantula.alert_apply(p_org, 'automation_skipped', present, p_asset, NULL, started);
         opened := opened + step.r_opened; resolved := resolved + step.r_resolved;
 
