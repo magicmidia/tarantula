@@ -358,6 +358,21 @@ impl Env {
         id
     }
 
+    /// The pinned SNMPv3 engine of an asset inserted directly (B7), with an optional different engine waiting.
+    pub async fn snmp_engine(&self, organization_id: &str, asset_id: &str, pending: bool) {
+        let mut tx = self.owner().await;
+        sqlx::query(
+            "INSERT INTO tarantula.asset_snmp_engines(organization_id,asset_id,engine_id,pending_engine_id,changed_at) VALUES ($1,$2,decode('800000010203','hex'),CASE WHEN $3 THEN decode('800000090909','hex') END,CASE WHEN $3 THEN clock_timestamp() END)",
+        )
+        .bind(organization_id)
+        .bind(asset_id)
+        .bind(pending)
+        .execute(&mut *tx)
+        .await
+        .expect("snmp engine fixture");
+        tx.commit().await.expect("commit snmp engine");
+    }
+
     /// A site inserted directly (name unique per call).
     pub async fn site(&self, organization_id: &str) -> String {
         let mut tx = self.owner().await;

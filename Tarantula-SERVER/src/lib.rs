@@ -99,6 +99,7 @@ pub mod service_accounts_api;
 pub mod service_routes;
 pub mod sessions;
 pub mod sites;
+pub mod snmp_engines;
 pub mod terminal;
 pub mod terminal_api;
 pub mod terminal_recording;

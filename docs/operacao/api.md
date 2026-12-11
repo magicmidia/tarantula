@@ -28,7 +28,7 @@ Regra da v1 declarada no próprio OpenAPI: o documento cobre o que o código já
 Colunas: **Autorização de acesso** vem de `security` e `x-service-access`; **Capacidade** é a que o portão de conta de serviço exige, não a decisão final por papel (o papel e o grant são decididos no handler; a matriz de papéis está em `docs/arquitetura/CONTRATO-OND-01.md` e é testada em `Tarantula-SERVER/tests/authorization_matrix.rs`). O WebSocket do terminal (`GET /terminal/ws`) aparece como operação do contrato, **mas a camada real de WebSocket está desligada**: veja [operacao.md](operacao.md#terminal-remoto).
 
 <!-- gerado:api:inicio -->
-**289 operações** em 62 grupos, lidas de `Tarantula-SERVER/protocol/admin.openapi.yaml` (caminhos relativos a `/api/v1`). Capacidade = a que o portão de conta de serviço exige (`Tarantula-SERVER/src/service_routes.rs`); `—` = fechada a token ou sem escopo de capacidade; `n/d` = a rota não está na tabela do portão.
+**291 operações** em 62 grupos, lidas de `Tarantula-SERVER/protocol/admin.openapi.yaml` (caminhos relativos a `/api/v1`). Capacidade = a que o portão de conta de serviço exige (`Tarantula-SERVER/src/service_routes.rs`); `—` = fechada a token ou sem escopo de capacidade; `n/d` = a rota não está na tabela do portão.
 
 #### Grupo `agent-enrollment-grants` (3)
 
@@ -70,7 +70,7 @@ Colunas: **Autorização de acesso** vem de `security` e `x-service-access`; **C
 | POST | `/organizations/{organizationId}/alerts/{alertId}/resolve` | `resolveAlert` | sessão ou token de serviço | AlertAcknowledge | `tarantula alerts resolve` |
 | POST | `/organizations/{organizationId}/alerts/{alertId}/silence` | `silenceAlert` | sessão ou token de serviço | AlertAcknowledge | `tarantula alerts silence` |
 
-#### Grupo `assets` (35)
+#### Grupo `assets` (37)
 
 | Método | Caminho | operationId | Autorização de acesso | Capacidade | CLI |
 |---|---|---|---|---|---|
@@ -97,6 +97,8 @@ Colunas: **Autorização de acesso** vem de `security` e `x-service-access`; **C
 | GET | `/organizations/{organizationId}/assets/{assetId}/rest-trust` | `getAssetRestTrust` | sessão ou token de serviço | HostKeyRead | `tarantula assets rest-trust get` |
 | PUT | `/organizations/{organizationId}/assets/{assetId}/rest-trust` | `setAssetRestTrust` | sessão ou token de serviço | HostKeyManage | `tarantula assets rest-trust set` |
 | POST | `/organizations/{organizationId}/assets/{assetId}/restore` | `restoreOrganizationAsset` | sessão ou token de serviço | AssetRestore | `tarantula assets restore` |
+| GET | `/organizations/{organizationId}/assets/{assetId}/snmp-engine` | `getAssetSnmpEngine` | sessão ou token de serviço | HostKeyRead | `tarantula assets snmp-engine get` |
+| PATCH | `/organizations/{organizationId}/assets/{assetId}/snmp-engine` | `decideAssetSnmpEngine` | sessão ou token de serviço | HostKeyManage | `tarantula assets snmp-engine decide` |
 | GET | `/organizations/{organizationId}/assets/{assetId}/terminal-availability` | `getTerminalAvailability` | só sessão (token de serviço recusado) | — | `tarantula terminal availability` |
 | GET | `/organizations/{organizationId}/assets/{assetId}/terminal-credentials` | `getTerminalCredentials` | só sessão (token de serviço recusado) | — | `tarantula terminal credentials get` |
 | PUT | `/organizations/{organizationId}/assets/{assetId}/terminal-credentials` | `putTerminalCredentials` | só sessão (token de serviço recusado) | — | `tarantula terminal credentials set` |

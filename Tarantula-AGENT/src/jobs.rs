@@ -54,8 +54,8 @@ use crate::{
         host_keys::{HostKeyBinding, HostKeyPolicy},
         rest::{RestAuth, RestCollector, RestConfig, TlsTrust},
         snmp::{
-            Limits as SnmpLimits, Policy as SnmpPolicy, Profile as SnmpProfile, SnmpClient,
-            SnmpError, WalkLimits,
+            Limits as SnmpLimits, Policy as SnmpPolicy, Profile as SnmpProfile, WalkLimits,
+            usm::{AuthProto, UsmCredentials},
         },
         ssh::{AuthAttempts, SshAuth, SshConfig, SshTransport},
         telnet::{TelnetConfig, TelnetTransport, TransportPolicy},
@@ -980,8 +980,21 @@ enum Access {
 }
 
 struct SnmpAccess {
-    community: Zeroizing<String>,
+    auth: SnmpAuth,
     policy: SnmpPolicy,
+}
+
+/// The secret of the SNMP access. v3 is authPriv only (SHA-256 and AES-128, what the client supports and what the
+/// discovery already uses): a credential without both passwords is refused, never lowered to a weaker level.
+enum SnmpAuth {
+    V2c {
+        community: Zeroizing<String>,
+    },
+    V3 {
+        user: String,
+        auth: Zeroizing<String>,
+        privacy: Zeroizing<String>,
+    },
 }
 
 struct Task {
@@ -994,6 +1007,8 @@ struct Task {
     address: SocketAddr,
     host: String,
     rest_pin: Option<[u8; 32]>,
+    /// B7: the SNMPv3 engine ID the signed package pins for the asset (`None`: none yet; the first one is learned).
+    snmp_engine: Option<Vec<u8>>,
     access: Access,
     credentials: Credentials,
     credential_ref: String,
@@ -1047,17 +1062,31 @@ async fn collect_neighbors(task: &mut Task) -> Ended {
     let task = &*task;
     let work = async {
         task.progress.store(10, Ordering::SeqCst);
-        let profile = SnmpProfile::v2c(&access.community).map_err(|_| "invalid_credential")?;
-        let mut client =
-            SnmpClient::connect(task.address, profile, access.policy, SnmpLimits::default())
-                .await
-                .map_err(|error| match error {
-                    SnmpError::Denied(_) => "snmp_denied",
-                    SnmpError::Timeout => "snmp_timeout",
-                    _ => "snmp_error",
-                })?;
+        let profile = match &access.auth {
+            SnmpAuth::V2c { community } => {
+                SnmpProfile::v2c(community).map_err(|_| "invalid_credential")?
+            }
+            SnmpAuth::V3 {
+                user,
+                auth,
+                privacy,
+            } => SnmpProfile::V3(
+                UsmCredentials::auth_priv(user, AuthProto::Sha256, auth, privacy)
+                    .map_err(|_| "invalid_credential")?,
+            ),
+        };
         task.progress.store(50, Ordering::SeqCst);
-        let read = neighbors::read(&mut client, &WalkLimits::default()).await?;
+        let read = neighbors::collect(
+            &task.store,
+            task.snmp_engine.as_deref(),
+            &task.asset_id,
+            task.address,
+            profile,
+            access.policy,
+            SnmpLimits::default(),
+            &WalkLimits::default(),
+        )
+        .await?;
         neighbors::report(
             &task.asset_id,
             &task.job_id,
@@ -2853,8 +2882,36 @@ impl JobSync {
                 Access::Rest(RestAuth::Basic),
                 material.into_collector_credentials().unwrap_or_default(),
             ),
-            // SNMPv2c: the legacy version is allowed only when the model lists it AND the credential is of that kind (SNMPv3
-            // needs the protocols of the profile, which the credential does not carry yet: `credential_kind_mismatch`).
+            // SNMPv3 (B7): authPriv only (SHA-256/AES-128), and only when the model lists `v3`. A credential without both
+            // passwords is `missing_credential`: it is never lowered to authNoPriv or noAuthNoPriv.
+            (TransportKind::Snmp, "snmp_v3") => {
+                let allow_v3 = published.model.transports.iter().any(|candidate| {
+                    candidate.kind == TransportKind::Snmp
+                        && candidate.snmp_versions.contains(&SnmpVersion::V3)
+                });
+                if !allow_v3 {
+                    return Ok(Err(Refusal::Fail("credential_kind_mismatch".to_owned())));
+                }
+                let (Some(user), Some(auth), Some(privacy)) = (
+                    username.clone(),
+                    material.field("auth_password"),
+                    material.field("priv_password"),
+                ) else {
+                    return Ok(Err(Refusal::Fail("missing_credential".to_owned())));
+                };
+                (
+                    Access::Snmp(SnmpAccess {
+                        auth: SnmpAuth::V3 {
+                            user,
+                            auth: Zeroizing::new(auth.to_owned()),
+                            privacy: Zeroizing::new(privacy.to_owned()),
+                        },
+                        policy: SnmpPolicy::default(),
+                    }),
+                    Credentials::default(),
+                )
+            }
+            // SNMPv2c: the legacy version is allowed only when the model lists it AND the credential is of that kind.
             (TransportKind::Snmp, "snmp_v2c") => {
                 let Some(community) = material.field("community") else {
                     return Ok(Err(Refusal::Fail("missing_credential".to_owned())));
@@ -2865,7 +2922,9 @@ impl JobSync {
                 });
                 (
                     Access::Snmp(SnmpAccess {
-                        community: Zeroizing::new(community.to_owned()),
+                        auth: SnmpAuth::V2c {
+                            community: Zeroizing::new(community.to_owned()),
+                        },
                         policy: SnmpPolicy {
                             allow_v2c,
                             ..SnmpPolicy::default()
@@ -2888,6 +2947,13 @@ impl JobSync {
             address: SocketAddr::new(ip, port),
             host: assignment.host.clone(),
             rest_pin,
+            snmp_engine: view
+                .body()
+                .assets
+                .iter()
+                .find(|asset| asset.asset_id == assignment.asset_id)
+                .map(|asset| asset.snmp_engine_id.clone())
+                .filter(|engine| !engine.is_empty()),
             access,
             credentials,
             credential_ref,

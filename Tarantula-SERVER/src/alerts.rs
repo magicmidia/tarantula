@@ -191,6 +191,7 @@ impl Handler for AlertConsumer {
                 | "config.version_created"
                 | "compliance.changed"
                 | "asset_host_key.changed"
+                | "asset_snmp_engine.changed"
                 | "retention.run_failed"
                 | "retention.run_succeeded"
                 | "change.failed"
@@ -243,6 +244,31 @@ impl Handler for AlertConsumer {
                     .bind(&asset)
                     .bind(&discriminator)
                     .bind(json!({ "algorithm": algorithm }))
+                    .execute(&mut **transaction)
+                    .await
+                    .map(|_| ())
+                    .map_err(failed)
+            }
+            // B7: the engine ID of an SNMPv3 asset differs from the pinned one. One alert per asset (no discriminator); the
+            // engines (a device identifier, no secret) travel in the detail for the administrator to decide.
+            "asset_snmp_engine.changed" => {
+                let asset = text_field(&payload, "asset_id", 64)
+                    .ok_or(HandlerError("invalid_payload"))?;
+                let engine = |name: &str| {
+                    text_field(&payload, name, 64).filter(|value| {
+                        value.len() % 2 == 0
+                            && (10..=64).contains(&value.len())
+                            && value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                    })
+                };
+                let (Some(observed), Some(pinned)) = (engine("engine_id"), engine("pinned_engine_id"))
+                else {
+                    return Err(HandlerError("invalid_payload"));
+                };
+                sqlx::query("SELECT r_id,r_action FROM tarantula.alert_raise($1,'snmp_engine_id_changed','asset',$2,'',NULL,$3)")
+                    .bind(organization)
+                    .bind(&asset)
+                    .bind(json!({ "engine_id": observed, "pinned_engine_id": pinned }))
                     .execute(&mut **transaction)
                     .await
                     .map(|_| ())

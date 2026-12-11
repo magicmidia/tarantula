@@ -19,9 +19,13 @@ use tarantula_contracts::neighbors::{
     Neighbor, Report,
 };
 
+use std::net::SocketAddr;
+
 use crate::collector::snmp::{
-    SnmpClient, SnmpError, WalkError, WalkLimits, ber::Oid, pdu::Value, walk,
+    Limits, Policy, Profile, SnmpClient, SnmpError, WalkError, WalkLimits, ber::Oid, pdu::Value,
+    walk,
 };
+use crate::spool::OrganizationStore;
 
 const REM: &[u32] = &[1, 0, 8802, 1, 1, 2, 1, 4, 1, 1];
 const LOC: &[u32] = &[1, 0, 8802, 1, 1, 2, 1, 3, 7, 1];
@@ -64,6 +68,7 @@ fn snmp_code(error: SnmpError) -> &'static str {
     match error {
         SnmpError::Timeout => "snmp_timeout",
         SnmpError::Denied(_) => "snmp_denied",
+        SnmpError::EngineIdChanged => "snmp_engine_id_changed",
         SnmpError::Agent { .. } => "snmp_agent_error",
         _ => "snmp_error",
     }
@@ -184,6 +189,56 @@ fn capabilities(bytes: &[u8]) -> Vec<String> {
 
 fn fits(value: &str, max: usize) -> bool {
     value.chars().count() <= max
+}
+
+/// B7: a coleta de vizinhos de UM ativo, de ponta a ponta. Em v3 fecha o ciclo do engine ID fixado: o fixado (pacote, ou o
+/// aprendido aqui) e exigido ANTES de qualquer mensagem autenticada (`snmp_engine_id_changed`, falha fechada, e o engine
+/// apresentado fica guardado para o relato ao SERVER); sem fixado, o primeiro engine confirmado por resposta autenticada e
+/// aprendido (confianca no primeiro uso). Em v2c nao ha engine: o ciclo nao existe.
+#[allow(clippy::too_many_arguments)]
+pub async fn collect(
+    store: &OrganizationStore,
+    package_pin: Option<&[u8]>,
+    asset_id: &str,
+    address: SocketAddr,
+    profile: Profile,
+    policy: Policy,
+    limits: Limits,
+    walk_limits: &WalkLimits,
+) -> Result<Read, &'static str> {
+    let v3 = matches!(profile, Profile::V3(_));
+    let mut client = SnmpClient::connect(address, profile, policy, limits)
+        .await
+        .map_err(|error| match error {
+            SnmpError::Denied(_) => "snmp_denied",
+            SnmpError::Timeout => "snmp_timeout",
+            _ => "snmp_error",
+        })?;
+    if v3 {
+        // Sem ler o fixado nao ha como saber se o engine e o certo: falha fechada.
+        let pin = crate::snmp_engines::pinned(store, package_pin, asset_id)
+            .await
+            .map_err(|_| "snmp_error")?;
+        client.expect_engine_id(pin);
+    }
+    let result = read(&mut client, walk_limits).await;
+    if v3 {
+        // Guardar e best effort: a coleta ja decidiu; o que nao ficou gravado e visto de novo no proximo contato.
+        match &result {
+            Err("snmp_engine_id_changed") => {
+                if let Some(refused) = client.refused_engine_id() {
+                    let _ = crate::snmp_engines::record_changed(store, asset_id, refused).await;
+                }
+            }
+            _ => {
+                if let Some(confirmed) = client.confirmed_engine_id() {
+                    let _ =
+                        crate::snmp_engines::learn(store, package_pin, asset_id, confirmed).await;
+                }
+            }
+        }
+    }
+    result
 }
 
 /// Le a LLDP-MIB do equipamento (somente GETBULK).

@@ -304,7 +304,11 @@ async fn report_host_keys(
         let Ok(batch) = report_batch(plan.store, 64).await else {
             continue;
         };
-        if batch.observations.is_empty() {
+        // B7: os engines SNMPv3 aprendidos/recusados vao no mesmo quadro (campo aditivo da 1.6).
+        let engines = crate::snmp_engines::report_batch(plan.store, 64)
+            .await
+            .unwrap_or_default();
+        if batch.observations.is_empty() && engines.is_empty() {
             continue;
         }
         let organization_id = plan.store.organization_id().as_bytes().to_vec();
@@ -325,6 +329,16 @@ async fn report_host_keys(
                     crate::protocol::HostKeyReport {
                         organization_id: organization_id.clone(),
                         observations,
+                        snmp_engines: engines
+                            .iter()
+                            .map(|(asset_id, engine_id, authenticated)| {
+                                crate::protocol::SnmpEngineObservation {
+                                    asset_id: asset_id.clone(),
+                                    engine_id: engine_id.clone(),
+                                    authenticated: *authenticated,
+                                }
+                            })
+                            .collect(),
                     },
                 )),
             })
@@ -336,6 +350,7 @@ async fn report_host_keys(
             {
                 if ack.stored {
                     let _ = mark_reported(plan.store, &batch.candidates, &batch.alert_ids).await;
+                    let _ = crate::snmp_engines::mark_reported(plan.store, &engines).await;
                 }
             }
             _ => return Err(AgentSyncError::UnexpectedFrame),

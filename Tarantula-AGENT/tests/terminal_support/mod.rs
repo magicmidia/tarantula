@@ -591,6 +591,7 @@ impl PackageSpec {
                     site_id: String::new(),
                     telnet_asset_enabled: self.telnet_asset,
                     management_address: self.management_address.clone(),
+                    ..Default::default()
                 });
                 body.credentials
                     .extend(self.writing.iter().map(|id| reference(&asset, id, 0)));
