@@ -10,6 +10,7 @@
 //!   AGENT holds; the cycle of corrections is the 04-T5 guard; the database refuses, to the owner too, what the policy
 //!   refuses.
 
+mod alerts_support;
 mod changes_support;
 mod collection_support;
 mod common;
@@ -39,10 +40,12 @@ use tarantula_contracts::{
     write_authorization_codec,
 };
 use tarantula_server::{
+    alerts::{AlertConsumer, CONSUMER, sweep_organization},
     automation::{self, Pass},
     changes::{self, Writable},
     credential_delivery::PackageSigner,
     dispatch::DispatchConfig,
+    outbox::{self, Applied},
     write_authorizations::WriteSigner,
 };
 
@@ -2452,5 +2455,83 @@ async fn of_two_concurrent_renewals_the_loser_is_told_to_read_again_not_that_it_
         ]
         .contains(status)),
         "{outcomes:?}"
+    );
+}
+
+/// Hands the outbox events of the type (of the organization) to the consumer of the alerts, as the broker would.
+async fn deliver_alerts(a: &Auto, kind: &str) -> usize {
+    let mut handled = 0;
+    for event in alerts_support::outbox_events(&a.w.lab.env, a.org(), kind).await {
+        let done = outbox::apply(&a.w.lab.env.db.runtime, CONSUMER, &event, &AlertConsumer).await;
+        assert!(
+            matches!(done, Ok(Applied::Processed | Applied::Duplicate)),
+            "{kind}: {done:?}"
+        );
+        handled += 1;
+    }
+    handled
+}
+
+#[tokio::test]
+async fn a_skipped_correction_alerts_once_and_the_one_that_applies_closes_it() {
+    let Some(a) = auto().await else { return };
+    a.enable().await;
+    // A second organization that skips nothing: the alert of this one never touches it.
+    let other = a.w.lab.env.org("auto-other").await;
+    let (asset, policy) = a.violating("fix_automatically").await;
+    let id = a.authorize(&policy, organization_scope()).await;
+    // Control: nothing was decided yet, nothing is announced.
+    assert_eq!(deliver_alerts(&a, "automation.skipped").await, 0);
+    assert!(
+        alerts_support::unresolved(&a.w.lab.env, a.org(), "automation_skipped")
+            .await
+            .is_empty()
+    );
+    // The model says nothing writes: `skipped`, announced; the consumer raises a medium alert about the asset.
+    assert_eq!(a.tick_with(never).await.skipped, 1);
+    assert_eq!(deliver_alerts(&a, "automation.skipped").await, 1);
+    // A redelivery and the sweeper's own reading change nothing: one alert.
+    assert_eq!(deliver_alerts(&a, "automation.skipped").await, 1);
+    sweep_organization(&a.w.lab.env.db.runtime, a.org(), &["automation"]).await;
+    let open = alerts_support::unresolved(&a.w.lab.env, a.org(), "automation_skipped").await;
+    assert_eq!(
+        (open.len(), open[0].severity.as_str(), open[0].occurrences),
+        (1, "medium", 1)
+    );
+    assert_eq!(open[0].detail, json!({"code": "action_not_writable"}));
+    let subject: String = sqlx::query_scalar("SELECT subject_id FROM tarantula.alerts WHERE id=$1")
+        .bind(&open[0].id)
+        .fetch_one(&mut *a.w.lab.env.owner().await)
+        .await
+        .expect("subject");
+    assert_eq!(subject, asset);
+    assert!(
+        alerts_support::alerts(&a.w.lab.env, &other, None)
+            .await
+            .is_empty()
+    );
+    // A renewal re-opens the episode and, with a model that writes, it applies: the alert closes by itself.
+    let version = a.revision(&id).await;
+    let (status, _, _) = a
+        .http(
+            a.admin(),
+            "PUT",
+            &format!("/automation-authorizations/{id}"),
+            &[("If-Match", &version)],
+            json!({"policy_id": policy, "rule_id": "ntp9", "scope": organization_scope(), "allow_offline": false, "valid_for_seconds": 3600}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(a.tick().await.applied, 1);
+    assert_eq!(deliver_alerts(&a, "automation.applied").await, 1);
+    assert!(
+        alerts_support::unresolved(&a.w.lab.env, a.org(), "automation_skipped")
+            .await
+            .is_empty()
+    );
+    let closed = alerts_support::alert(&a.w.lab.env, &open[0].id).await;
+    assert_eq!(
+        (closed.state.as_str(), closed.resolution.as_deref()),
+        ("resolved", Some("auto"))
     );
 }

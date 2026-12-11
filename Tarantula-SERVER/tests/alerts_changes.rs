@@ -21,7 +21,7 @@ use axum::http::StatusCode;
 use changes_support::{World, report};
 use serde_json::json;
 use tarantula_server::{
-    alerts::{AlertConsumer, CONSUMER},
+    alerts::{AlertConsumer, CONSUMER, sweep, sweep_organization},
     dispatch::{Outcome, Reply},
     outbox::{self, Applied},
 };
@@ -438,4 +438,79 @@ async fn a_signal_of_one_organization_never_reaches_the_change_of_another() {
         matches!(done, Err(outbox::ApplyError::Handler("invalid_payload"))),
         "{done:?}"
     );
+}
+
+/// The status of an organization, as an administrator of the installation would leave it.
+async fn set_status(env: &org_fixture::Env, org: &str, status: &str) {
+    let mut tx = env.owner().await;
+    sqlx::query("UPDATE tarantula.organizations SET status=$2,revision=revision+1 WHERE id=$1")
+        .bind(org)
+        .bind(status)
+        .execute(&mut *tx)
+        .await
+        .expect("status");
+    tx.commit().await.expect("commit");
+}
+
+#[tokio::test]
+async fn a_change_held_by_a_suspended_organization_alerts_until_it_is_reactivated() {
+    let Some(w) = World::with(Default::default(), |s| s).await else {
+        return;
+    };
+    let pool = &w.lab.env.db.runtime;
+    let asset = w.asset().await;
+    let (change, _job) = w.prepared(&asset, World::vlan()).await;
+    // Another organization, suspended, with nothing waiting: it gets nothing.
+    let other = w.lab.env.org("held-other").await;
+    // Control: an ACTIVE organization with an accepted change is not an alert.
+    sweep(pool, &["suspended_changes"]).await;
+    assert!(
+        unresolved(&w.lab.env, w.org(), "change_organization_suspended")
+            .await
+            .is_empty()
+    );
+    set_status(&w.lab.env, w.org(), "suspended").await;
+    set_status(&w.lab.env, &other, "suspended").await;
+    // The sweep of the installation reads suspended organizations for this source; twice does not duplicate.
+    sweep(pool, &["suspended_changes"]).await;
+    sweep(pool, &["suspended_changes"]).await;
+    let held = unresolved(&w.lab.env, w.org(), "change_organization_suspended").await;
+    assert_eq!(
+        (held.len(), held[0].severity.as_str(), held[0].occurrences),
+        (1, "medium", 1)
+    );
+    let subject: String = sqlx::query_scalar("SELECT subject_id FROM tarantula.alerts WHERE id=$1")
+        .bind(&held[0].id)
+        .fetch_one(&mut *w.lab.env.owner().await)
+        .await
+        .expect("subject");
+    assert_eq!(subject, change);
+    assert!(alerts(&w.lab.env, &other, None).await.is_empty());
+    // A suspended organization still opens no OTHER alert (DEC-067): only the suspension itself is one.
+    let other_type = alerts_support::raise(
+        &w.lab.env,
+        w.org(),
+        "agent_offline",
+        "agent",
+        "ab",
+        "",
+        None,
+        json!({}),
+    )
+    .await;
+    assert_eq!(other_type.1, "suspended");
+    // Reactivated: the change is no longer held, and the alert closes by itself.
+    set_status(&w.lab.env, w.org(), "active").await;
+    sweep_organization(pool, w.org(), &["suspended_changes"]).await;
+    assert!(
+        unresolved(&w.lab.env, w.org(), "change_organization_suspended")
+            .await
+            .is_empty()
+    );
+    let closed = alerts_support::alert(&w.lab.env, &held[0].id).await;
+    assert_eq!(
+        (closed.state.as_str(), closed.resolution.as_deref()),
+        ("resolved", Some("auto"))
+    );
+    set_status(&w.lab.env, &other, "active").await;
 }

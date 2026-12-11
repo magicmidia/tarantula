@@ -990,3 +990,105 @@ async fn no_alert_trail_or_event_holds_text_of_the_inventory_or_a_planted_secret
         assert_eq!(count(table).await, 0, "{table}");
     }
 }
+
+/// The state an AGENT reported (0610), written as the owner (the runtime has no privilege on the table).
+async fn storage_state(lab: &Lab, org: &str, agent: &[u8], level: &str) {
+    let mut tx = lab.env.owner().await;
+    sqlx::query("INSERT INTO tarantula.agent_storage_state(organization_id,agent_instance_id,level,free_mib,collection_paused) VALUES ($1,$2,$3,7,$3='full') ON CONFLICT (organization_id,agent_instance_id) DO UPDATE SET level=EXCLUDED.level,collection_paused=EXCLUDED.collection_paused")
+        .bind(org)
+        .bind(agent)
+        .bind(level)
+        .execute(&mut *tx)
+        .await
+        .expect("storage state");
+    tx.commit().await.expect("commit");
+}
+
+#[tokio::test]
+async fn a_full_or_low_volume_of_an_agent_raises_and_closes_with_the_state_it_reported() {
+    let Some(lab) = Lab::new().await else { return };
+    let agent = lab.env.agent(&lab.org).await;
+    let id = hex(&agent);
+    // Another organization has an AGENT with a full volume too: nothing of it reaches this one.
+    let other = lab.env.org("storage-other").await;
+    let stranger = lab.env.agent(&other).await;
+    storage_state(&lab, &other, &stranger, "full").await;
+    // Control: a volume that is ok raises nothing.
+    storage_state(&lab, &lab.org, &agent, "ok").await;
+    sweeping(&lab, &["agent_storage"]).await;
+    assert!(
+        unresolved(&lab.env, &lab.org, "agent_disk_full")
+            .await
+            .is_empty()
+    );
+    assert!(
+        unresolved(&lab.env, &lab.org, "agent_disk_low")
+            .await
+            .is_empty()
+    );
+    // Full: critical, about THAT agent; sweeping again does not duplicate or rewrite it.
+    storage_state(&lab, &lab.org, &agent, "full").await;
+    sweeping(&lab, &["agent_storage"]).await;
+    sweeping(&lab, &["agent_storage"]).await;
+    let full = unresolved(&lab.env, &lab.org, "agent_disk_full").await;
+    assert_eq!(
+        (full.len(), full[0].severity.as_str(), full[0].occurrences),
+        (1, "critical", 1)
+    );
+    let subject: String = sqlx::query_scalar("SELECT subject_id FROM tarantula.alerts WHERE id=$1")
+        .bind(&full[0].id)
+        .fetch_one(&lab.env.db.migration)
+        .await
+        .expect("subject");
+    assert_eq!(subject, id);
+    assert!(
+        unresolved(&lab.env, &other, "agent_disk_full")
+            .await
+            .is_empty(),
+        "the other organization was not swept"
+    );
+    // Low: the full one closes by itself and the (low) warning takes its place.
+    storage_state(&lab, &lab.org, &agent, "low").await;
+    sweeping(&lab, &["agent_storage"]).await;
+    assert!(
+        unresolved(&lab.env, &lab.org, "agent_disk_full")
+            .await
+            .is_empty()
+    );
+    let low = unresolved(&lab.env, &lab.org, "agent_disk_low").await;
+    assert_eq!((low.len(), low[0].severity.as_str()), (1, "low"));
+    let closed = alert(&lab.env, &full[0].id).await;
+    assert_eq!(
+        (closed.state.as_str(), closed.resolution.as_deref()),
+        ("resolved", Some("auto"))
+    );
+    // Full again, then an AGENT whose binding ended is no longer this organization's concern.
+    storage_state(&lab, &lab.org, &agent, "full").await;
+    sweeping(&lab, &["agent_storage"]).await;
+    assert_eq!(
+        unresolved(&lab.env, &lab.org, "agent_disk_full")
+            .await
+            .len(),
+        1
+    );
+    let mut tx = lab.env.owner().await;
+    sqlx::query("UPDATE tarantula.agent_organization_bindings SET status='revoked',revoked_at=clock_timestamp() WHERE agent_instance_id=$1 AND organization_id=$2")
+        .bind(&agent)
+        .bind(&lab.org)
+        .execute(&mut *tx)
+        .await
+        .expect("revoke");
+    tx.commit().await.expect("commit");
+    sweeping(&lab, &["agent_storage"]).await;
+    assert!(
+        unresolved(&lab.env, &lab.org, "agent_disk_full")
+            .await
+            .is_empty()
+    );
+    // The other organization's own sweep does raise its alert (the control of the isolation above).
+    sweep_organization(&lab.env.db.runtime, &other, &["agent_storage"]).await;
+    assert_eq!(
+        unresolved(&lab.env, &other, "agent_disk_full").await.len(),
+        1
+    );
+}

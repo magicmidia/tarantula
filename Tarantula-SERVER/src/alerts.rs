@@ -4,13 +4,14 @@
 //!
 //! * **The consumer** ([`AlertConsumer`], the inbox of 03-T2, consumer [`CONSUMER`]) turns the events the sources
 //!   already announce (`config.collection_failed`, `config.version_created`, `compliance.changed`,
-//!   `asset_host_key.changed`, `retention.run_failed`, `retention.run_succeeded`, and the transitions of a change,
-//!   04-T8b) into `alert_raise` / `alert_clear` / `alert_reconcile`. A source never calls them in its own transaction: if the alert fails, the
+//!   `asset_host_key.changed`, `retention.run_failed`, `retention.run_succeeded`, the transitions of a change,
+//!   04-T8b, and the decisions of the automatic correction, `automation.applied`/`automation.skipped`) into `alert_raise` / `alert_clear` / `alert_reconcile`. A source never calls them in its own transaction: if the alert fails, the
 //!   ingestion, the dispatch or the evaluation stays as it was and the inbox delivers the event again.
 //! * **The sweeper** ([`sweep`], [`run_sweeper`]) reads, every minute and for each active organization, the
 //!   conditions that come from TIME or from STATE (an AGENT that went quiet, a certificate, a credential or a
 //!   package near its end, a Git destination that cannot export, a failing collection, a critical violation,
-//!   a host key decided by an administrator, the end of a silence). One source per transaction: a source that
+//!   a host key decided by an administrator, the storage an AGENT reported, a correction that was skipped, a change
+//!   held by a suspended organization, the end of a silence). One source per transaction: a source that
 //!   fails is counted and never stops the others.
 //! * **Retention** ([`purge`], called by the scheduler of `retention`): resolved alerts and their trail 365 days
 //!   after they were resolved (P-46).
@@ -31,7 +32,7 @@ use crate::{
 
 pub const CONSUMER: &str = "alerts";
 /// Every source the sweeper reads, in the order it reads them (each one in its own transaction).
-pub const SOURCES: [&str; 9] = [
+pub const SOURCES: [&str; 12] = [
     "agents",
     "certificates",
     "credentials",
@@ -40,8 +41,13 @@ pub const SOURCES: [&str; 9] = [
     "collections",
     "compliance",
     "host_keys",
+    "agent_storage",
+    "automation",
+    "suspended_changes",
     "silences",
 ];
+/// The only source a SUSPENDED organization is swept for.
+const SUSPENDED_SOURCE: &str = "suspended_changes";
 /// The sweeper's cadence (04-T8: every 60 s).
 pub const SWEEP_EVERY: Duration = Duration::from_secs(60);
 
@@ -198,6 +204,8 @@ impl Handler for AlertConsumer {
                 | "change.uncertain"
                 | "change.verifying"
                 | "change.completed"
+                | "automation.skipped"
+                | "automation.applied"
         ) {
             return Ok(());
         }
@@ -205,6 +213,12 @@ impl Handler for AlertConsumer {
             serde_json::from_slice(&event.payload).map_err(|_| HandlerError("invalid_payload"))?;
         let organization = event.organization_id.as_str();
         match kind {
+            // B8: the decision of the engine says which asset to look at; the alert is what the decisions say NOW.
+            "automation.skipped" | "automation.applied" => {
+                let asset = text_field(&payload, "asset_id", 64)
+                    .ok_or(HandlerError("invalid_payload"))?;
+                reconcile(transaction, organization, "automation", Some(&asset), None).await
+            }
             "config.collection_failed" | "config.version_created" => {
                 let asset = text_field(&payload, "asset_id", 64)
                     .ok_or(HandlerError("invalid_payload"))?;
@@ -427,6 +441,23 @@ pub async fn sweep(pool: &PgPool, sources: &[&str]) -> SweepReport {
     for organization in &organizations {
         report.add(sweep_organization(pool, organization, sources).await);
     }
+    // B8: a suspended organization keeps its alerts and opens none, EXCEPT the one that is the suspension itself
+    // (a change held by it), which only this source reads there.
+    if sources.contains(&SUSPENDED_SOURCE) {
+        match sqlx::query_scalar::<_, String>(
+            "SELECT r_organization_id FROM tarantula.alert_suspended_organizations()",
+        )
+        .fetch_all(pool)
+        .await
+        {
+            Ok(suspended) => {
+                for organization in &suspended {
+                    report.add(sweep_organization(pool, organization, &[SUSPENDED_SOURCE]).await);
+                }
+            }
+            Err(_) => report.failures += 1,
+        }
+    }
     report
 }
 
@@ -490,10 +521,10 @@ mod tests {
     }
 
     #[test]
-    fn the_sources_of_the_sweeper_are_nine_and_unique() {
+    fn the_sources_of_the_sweeper_are_twelve_and_unique() {
         let mut seen = std::collections::BTreeSet::new();
         assert!(SOURCES.iter().all(|source| seen.insert(*source)));
-        assert_eq!(seen.len(), 9);
+        assert_eq!(seen.len(), 12);
         assert!(
             organization_token("a-1_B") && !organization_token("") && !organization_token("a b")
         );

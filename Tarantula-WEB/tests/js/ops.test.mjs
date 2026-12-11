@@ -159,6 +159,7 @@ test('silenciado só enquanto vale e nunca um alerta resolvido', () => {
 test('rótulos: tipo desconhecido aparece como veio e o motivo indisponível nunca some', () => {
   assert.equal(typeLabel('agent_offline'), 'AGENT sem sessão');
   assert.equal(typeLabel('tipo_novo'), 'tipo_novo');
+  for (const code of ['agent_disk_full', 'agent_disk_low', 'automation_skipped', 'change_organization_suspended']) assert.notEqual(typeLabel(code), code);
   assert.match(unavailableText('agent_does_not_report_storage'), /espaço em disco/);
   assert.match(unavailableText('motivo_novo'), /motivo_novo/);
   assert.equal(subjectText({ kind: 'asset', id: 'a1', hostname: 'core-sw-01' }), 'core-sw-01');
