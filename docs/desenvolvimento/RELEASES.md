@@ -26,4 +26,4 @@ As ondas foram numeradas pelos marcos de STATUS do próprio projeto; a versão m
 | v0.6.0 | 6 | `276b026` | 10/11/2026 | OND-04: políticas, conformidade, mudanças, alertas (contrato e núcleo) |
 | v0.7.0 | 7 | `3ca3492` | 14/11/2026 | OND-04 a OND-07: conformidade e correções, descoberta, topologia, terminal, CLI/TUI completa, contas de serviço, pacotes, aceites de laboratório |
 | v0.8.0 | 8 | `3051da0` | 18/11/2026 | manutenção pela WEB, 2FA opcional e obrigatório por organização, ambiente local completo, armazenamento do AGENT, porta por ativo, comando `tarantula` e guia Ubuntu 26.04 |
-| 0.9.0 | 9 (em andamento) | — | — | escrita no catálogo Cisco, revogação de AGENT, serviço do Windows, chaves de host SSH, estado da organização no pacote, restauração de versão, WEB de escrita, rotação de chaves, engine ID SNMPv3, alertas faltantes |
+| v0.9.0 | 9 | `f0726f4` | 11/12/2026 | escrita no catálogo Cisco, revogação de AGENT, serviço do Windows, chaves de host SSH, estado da organização no pacote, restauração de versão, WEB de escrita, rotação de chaves, engine ID SNMPv3, alertas faltantes |
