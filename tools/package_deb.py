@@ -22,7 +22,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import package_common as C  # noqa: E402
 from package_common import WORK, Report, podman, text  # noqa: E402
 
-DEB_VERSION = "0.1.0-1"
+DEB_VERSION = "0.9.0~dev-1"
 DEB_VERSION_NEXT = "0.1.1-1"
 DEBS = WORK / "debs"
 PREFIX = "tarantula-pkg-"
