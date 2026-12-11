@@ -34,9 +34,10 @@ Modelo indisponível: informar e perguntar; nunca substituir em silêncio (AGENT
 
 - Até 3 trilhas de código em paralelo, em worktrees próprios; todo briefing do Pleno parte de `docs/desenvolvimento/BRIEFING-PLENO.md`, lições de `docs/desenvolvimento/LICOES-REVISAO.md`; conflitos de manifesto/OpenAPI/texto: `tools/merge_union.py`. Capacidade nova entra dentro da macro `catalog!` de `authorization.rs`. O target Cargo é compartilhado (`.cargo/config.toml` local); o script limpa os 4 pacotes do projeto ao trocar de worktree.
 
+- Git e releases (DEC-142, `docs/desenvolvimento/RELEASES.md`): remoto `origin` = `github.com/magicmidia/tarantula`, `main` sempre alinhada (integrou na `main` local, envie com `git push origin main`; nunca `--force`). Branches de worktree não são enviadas. Onda fechada = `0.X.0` com tag e release; correção = `0.X.Y`; `1.0.0` só por declaração do responsável.
 - O subagente não vê esta conversa: o briefing leva objetivo, arquivos a ler, arquivos que ele possui, critério de pronto e o que já foi descartado.
 - Um dono por arquivo. Paralelismo só em conjuntos de arquivos disjuntos; nunca dois escritores no mesmo arquivo; nunca reverter trabalho alheio.
-- Subagentes não decidem produto/arquitetura, não adicionam dependências e não fazem commit/push. O repositório ainda não tem commits (branch `master`): não criar commit, branch ou push sem pedido do usuário.
+- Subagentes não decidem produto/arquitetura, não adicionam dependências e não fazem commit/push. Commit na `main` local pelo Gerente; push para `origin main` conforme DEC-142; subagentes não fazem push.
 - Resultado de subagente é relato, não prova: conferir diff e saída de comando antes de repassar.
 
 ## Skills por tarefa (carregar só as pertinentes)

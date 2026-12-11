@@ -16,7 +16,7 @@ return [
     'name' => env('APP_NAME', 'Laravel'),
 
     // Versão do build exibida no rodapé da WEB; o empacotamento define APP_VERSION.
-    'version' => env('APP_VERSION', '0.1.0'),
+    'version' => env('APP_VERSION', '0.9.0-dev'),
 
     /*
     |--------------------------------------------------------------------------
