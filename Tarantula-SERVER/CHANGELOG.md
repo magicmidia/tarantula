@@ -2,6 +2,33 @@
 
 Notas das versões do SERVER, embutidas no executável e servidas por `GET /api/v1/changelog`. Cada versão tem um título `## <versão> - <data>`, seções `### <nome>` e itens `- <texto>`. O teste `tests/changelog.rs` exige que a primeira versão seja a do build (`Cargo.toml`): ao mudar a versão do pacote, acrescente aqui as notas dela.
 
+## 0.9.0 - 2026-12-11
+
+### Escrita e correções
+- Escrita `set_vlan` nos modelos Cisco IOS do catálogo, com persona de laboratório; a restauração de uma versão de configuração passa a ser uma mudança derivada (DEC-019), não restaurável na prévia quando a ação não é reversível.
+- Estado da organização no pacote de operação assinado: com a organização suspensa o AGENT adia a escrita e não inicia coleta nova, e não renova prazos (DEC-070/071).
+- Validade do pacote de operação configurável (padrão 35 dias, de 32 a 45).
+
+### AGENT, inscrição e serviço
+- Revogação e reinscrição de AGENT, com tela de AGENTs na WEB.
+- Serviço do Windows (SCM) para AGENT e SERVER, com ACL com dono e `service enroll` do AGENT.
+- Chaves de host SSH vistas pelo AGENT chegam ao SERVER como candidatas e divergências, com o alerta `host_key_changed` (protocolo 1.6, com recuo para o anterior).
+- Engine ID SNMPv3 fixado por ativo (primeira observação autenticada), coleta SNMPv3 de vizinhos e o alerta `snmp_engine_id_changed`, com decisão por API, CLI e TUI.
+
+### Alertas
+- Alertas de armazenamento do AGENT cheio e baixo, de correção automática pulada e de mudança parada por organização suspensa (exceção estreita a DEC-067, DEC-143).
+
+### WEB
+- Configurações > Escrita: política de escrita offline com prova recente e autorizações de escrita com revogação.
+- Edição de agendas unificada, com `If-Match`.
+
+### Segurança e chaves
+- `tarantula-server keys rotate` rotaciona as chaves de aplicação (TOTP, credenciais e PKI) com o SERVER parado; a verificação da chave TOTP pelo console e a independência da chave de gravação no arranque fazem parte dela.
+- O bloqueio do segundo fator obrigatório vale em todas as rotas, inclusive na troca de contexto de organização e em `/auth/me/grants`.
+
+### Limitações conhecidas
+- Em desenvolvimento: nada disto foi homologado nas plataformas da matriz nem em escala.
+
 ## 0.1.0 - 2026-10-23
 
 ### Acesso e contas

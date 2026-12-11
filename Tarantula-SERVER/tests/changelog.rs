@@ -69,7 +69,12 @@ async fn any_signed_in_account_reads_the_notes_of_this_build_and_nobody_else() {
         .map(|item| item.as_str().unwrap())
         .collect();
     assert!(served_items.len() >= 5);
-    assert!(served_items[0].starts_with("Login local com senha e TOTP"));
+    assert!(served_items[0].starts_with("Escrita `set_vlan`"));
+    assert!(
+        served_items
+            .iter()
+            .any(|item| item.starts_with("Login local com senha e TOTP"))
+    );
     for item in served_items {
         let start: String = item.chars().take(30).collect();
         assert!(file.contains(&start), "{start}");

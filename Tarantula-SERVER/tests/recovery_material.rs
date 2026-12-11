@@ -1645,8 +1645,8 @@ async fn a_lock_set_far_in_the_future_reads_as_a_long_lock_and_the_documented_un
 // --- (h) catalog invariants ---------------------------------------------------------------------
 
 #[tokio::test]
-async fn no_security_definer_routine_is_executable_by_public_and_the_console_role_has_exactly_ten()
-{
+async fn no_security_definer_routine_is_executable_by_public_and_the_console_role_has_exactly_the_listed_routines()
+ {
     let _serial = SERIAL.lock().await;
     let Some(env) = env().await else { return };
     let public: Vec<(String,)> = sqlx::query_as(
@@ -1698,11 +1698,14 @@ async fn no_security_definer_routine_is_executable_by_public_and_the_console_rol
             "recovery_material_console_status",
             "recovery_material_is_active",
             "recovery_material_lock_status",
+            // 0650 (B6): `tarantula-server keys rotate` e a verificacao da chave TOTP rodam no console.
+            "register_totp_key_check",
             "release_restore_hold",
             "restore_reconcile_preview",
             "revoke_agent_certificate_console",
             "set_device_model_maturity_console",
-            "set_user_mfa_console"
+            "set_user_mfa_console",
+            "totp_key_check_state"
         ]
     );
     // ... and the privileges granted to that role directly (not through PUBLIC).

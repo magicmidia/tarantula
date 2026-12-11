@@ -9,7 +9,7 @@ FROM ${BUILD_IMAGE} AS bins
 FROM ${WEB_APP_IMAGE} AS webapp
 
 FROM ${BASE_IMAGE} AS pack
-ARG DEB_VERSION=0.9.0~dev-1
+ARG DEB_VERSION=0.9.0-1
 COPY --from=bins /out /bins
 COPY --from=webapp /app /webapp
 COPY packaging /packaging
