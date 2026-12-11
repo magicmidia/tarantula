@@ -1155,7 +1155,15 @@ mod tests {
         }))
         .expect("the schedule document");
         let models = (0..16)
-            .map(|index| (format!("{index:064x}"), vec![0x7b_u8; 48 * 1024]))
+            .map(|index| {
+                (
+                    format!("{index:064x}"),
+                    vec![
+                        0x7b_u8;
+                        tarantula_contracts::operation_package::MAX_SCHEDULE_MODEL_BYTES / 16
+                    ],
+                )
+            })
             .collect();
         (documents, models)
     }

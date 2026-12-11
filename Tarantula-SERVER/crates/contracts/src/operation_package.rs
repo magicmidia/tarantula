@@ -45,7 +45,11 @@ pub const MAX_CREDENTIAL_REFERENCES: usize = 10_000;
 pub const MAX_COLLECTION_SCHEDULES: usize = 300;
 pub const MAX_SCHEDULE_ASSET_REFS: usize = 6_000;
 pub const MAX_SCHEDULE_MODELS: usize = 16;
-pub const MAX_SCHEDULE_MODEL_BYTES: usize = 768 * 1024;
+/// 0.9.0: 768 -> 512 KiB. The worst-case body (every section at its cap, UUIDs) passed 5 MiB (5 366 302 B) after
+/// `organization_state`, `snmp_engine_id` (32 B x 5 000 assets) and `management_port` joined the package. The sum of the
+/// canonical models is the only ceiling not tied to the number of assets (DEC-015): the 14 models of the catalog weigh
+/// 90 KB together (largest 9.8 KB; `models/`, 11/12/2026), so 512 KiB (32 KiB per model) keeps 3x headroom.
+pub const MAX_SCHEDULE_MODEL_BYTES: usize = 512 * 1024;
 pub const MAX_SCHEDULE_ZONES: usize = 16;
 /// Chaves revogadas entregues por ativo (as mais recentes): as aprovadas sao uma por algoritmo.
 pub const MAX_REVOKED_KEYS_PER_ASSET: usize = 8;
